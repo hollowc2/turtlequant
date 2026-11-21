@@ -122,3 +122,9 @@ def test_vpn_credentials_come_from_the_env_file_not_the_repo():
     vpn = _live_service("turtlequant-vpn")
     assert '"${PIA_USERNAME:-}"' in vpn and '"${PIA_PASSWORD:-}"' in vpn
     assert re.search(r"image: qmcgaw/gluetun:v\d+\.\d+\.\d+$", vpn, re.M)  # pinned, never :latest
+
+
+def test_live_bot_signs_as_a_deposit_wallet_with_a_funder_from_the_env():
+    env = _live_service("turtlequant-bot-live")
+    assert 'POLYMARKET_SIGNATURE_TYPE: "${POLYMARKET_SIGNATURE_TYPE:-3}"' in env
+    assert 'POLYMARKET_FUNDER: "${POLYMARKET_FUNDER:-}"' in env

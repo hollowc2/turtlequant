@@ -81,8 +81,12 @@ services:
       POLYMARKET_API_KEY: "${POLYMARKET_API_KEY:-}"
       POLYMARKET_API_SECRET: "${POLYMARKET_API_SECRET:-}"
       POLYMARKET_API_PASSPHRASE: "${POLYMARKET_API_PASSPHRASE:-}"
-      POLYMARKET_SIGNATURE_TYPE: "0"
-      POLYMARKET_FUNDER: ""
+      # Polymarket rejects new plain EOAs, so live trades as signature type 3: the
+      # EOA signs, the deposit wallet (POLYMARKET_FUNDER, from
+      # scripts/setup_deposit_wallet.py) holds the pUSD. Without a funder the bot
+      # refuses to start rather than sign for the EOA.
+      POLYMARKET_SIGNATURE_TYPE: "${POLYMARKET_SIGNATURE_TYPE:-3}"
+      POLYMARKET_FUNDER: "${POLYMARKET_FUNDER:-}"
 
   turtlequant-grafana-exporter-live:
     extends:

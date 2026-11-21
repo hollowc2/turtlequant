@@ -165,6 +165,36 @@ def test_build_clob_client_derives_api_creds_when_not_in_env(monkeypatch):
     fake_client.set_api_creds.assert_called_once_with(fake_creds)
 
 
+def test_live_deposit_wallet_passes_type_3_and_funder_to_the_client(monkeypatch):
+    monkeypatch.setenv("POLYMARKET_PRIVATE_KEY", "0x" + "11" * 32)
+    monkeypatch.setenv("POLYMARKET_SIGNATURE_TYPE", "3")
+    monkeypatch.setenv("POLYMARKET_FUNDER", "0xdeposit")
+    monkeypatch.delenv("POLYMARKET_API_KEY", raising=False)
+    monkeypatch.delenv("API_KEY", raising=False)
+    fake_client = MagicMock()
+
+    with patch("py_clob_client_v2.ClobClient", return_value=fake_client) as mock_ctor:
+        ExecutionClient(mode="live", allow_live=True)
+
+    kwargs = mock_ctor.call_args.kwargs
+    assert kwargs["signature_type"] == 3
+    assert kwargs["funder"] == "0xdeposit"
+
+
+@pytest.mark.parametrize("signature_type", ["1", "2", "3"])
+def test_live_wallet_signature_type_without_a_funder_refuses_to_start(monkeypatch, signature_type):
+    monkeypatch.setenv("POLYMARKET_PRIVATE_KEY", "0x" + "11" * 32)
+    monkeypatch.setenv("POLYMARKET_SIGNATURE_TYPE", signature_type)
+    for name in ("POLYMARKET_FUNDER", "FUNDER_ADDRESS", "DEPOSIT_WALLET_ADDRESS"):
+        monkeypatch.delenv(name, raising=False)
+
+    with patch("py_clob_client_v2.ClobClient") as mock_ctor:
+        with pytest.raises(RuntimeError, match="POLYMARKET_FUNDER"):
+            ExecutionClient(mode="live", allow_live=True)
+
+    mock_ctor.assert_not_called()
+
+
 @pytest.mark.parametrize("mode", ["paper", "shadow"])
 def test_non_live_client_ignores_wallet_key(monkeypatch, mode):
     monkeypatch.setenv("POLYMARKET_PRIVATE_KEY", "0x" + "11" * 32)

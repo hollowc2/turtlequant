@@ -445,6 +445,13 @@ class ExecutionClient:
             kwargs["signature_type"] = signature_type
         if funder:
             kwargs["funder"] = funder
+        # Signature types 1-3 sign for a wallet other than the EOA. Without its
+        # address the client would quote and sign for the EOA instead.
+        if signature_type and not funder:
+            raise RuntimeError(
+                "POLYMARKET_FUNDER (the wallet address) is required when "
+                f"POLYMARKET_SIGNATURE_TYPE={signature_type}"
+            )
 
         if api_key and api_secret and api_passphrase:
             kwargs["creds"] = ApiCreds(

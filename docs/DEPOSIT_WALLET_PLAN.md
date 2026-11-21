@@ -66,6 +66,25 @@ Sources: <https://docs.polymarket.com/trading/deposit-wallets>,
    `transferErc20`)? The docs do not say transfers to arbitrary addresses are allowed.
 3. Is the EOA maybe allowlistable? (Probably not worth chasing; deposit wallet is the default.)
 
+## Progress (2026-11-21)
+
+- Decision: new wallets need the deposit-wallet flow; we commit to it.
+- Done and committed: `scripts/setup_deposit_wallet.py` (status, deploy, fund, approve,
+  withdraw; uses `polymarket-client` in its own `uv run` env, which conflicts with
+  `py-clob-client-v2`, so it must never join the bot's dependencies); the bot refuses
+  type 1-3 without `POLYMARKET_FUNDER`; `docker-compose.live.yml` defaults to type 3 with
+  the funder from `.env`.
+- The pinned `py-clob-client-v2` 1.0.1 already signs type-3 orders (funder is the order
+  signer; balance reads send the builder's signature type), so no client swap is planned.
+  Confirm with the $1 order in phase 5.
+- Our deposit wallet, derived locally and confirmed not yet deployed on-chain:
+  `0xfe506Aed6F252004b9E74b78CB314f9bDec57828` (EOA `0xe9B7C15857a8a8DdFA63bF8dfb81410a1c4f3984`).
+- Not done: phases 2-6. All need the Builder key in helios `.env`
+  (`POLY_BUILDER_API_KEY`, `POLY_BUILDER_SECRET`, `POLY_BUILDER_PASSPHRASE`).
+- Unverified until run: that `deploy` works with only a Builder key, that
+  `transfer_erc20` accepts the EOA as recipient (phase 3), and the "order signer has to
+  be the API key address" issue some users hit with type 3 (py-clob-client-v2 #77, #83).
+
 ## Phases
 
 Each phase ends with a check and a stop. Use throwaway amounts (**$1**) until phase 4.
