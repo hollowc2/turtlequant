@@ -20,6 +20,15 @@ was rejected. Read `docs/OPS.md` ("Live bot VPN" and the live sections) first.
   `400 {"error":"maker address not allowed, please use the deposit wallet flow"}`.
   The bot signs as a plain EOA (signature type 0) and the CLOB rejects it.
 
+## How the old bot worked (found 2026-11-21)
+
+The March 2026 `streak-live-bot` in `/opt/polymarket/app` (git history) traded live
+with **signature type 0 (plain EOA)** through a **gluetun + PIA Portugal sidecar**
+(commits 12872c8, 48200e0). So our VPN setup matches what worked. The difference is
+the wallet and the date: that key traded before 2026-05-04, ours is new. Its private
+key is no longer in any `.env` on helios. Cheapest next test: if the user can recover
+that old EOA, try it with type 0 and a $1 order before building the deposit-wallet flow.
+
 ## What Polymarket requires (from the docs; NOT yet tested here)
 
 Sources: <https://docs.polymarket.com/trading/deposit-wallets>,
