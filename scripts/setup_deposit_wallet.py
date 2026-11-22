@@ -42,6 +42,7 @@ from urllib.parse import urlsplit
 from dotenv import load_dotenv
 from eth_account import Account
 from web3 import Web3
+from web3.middleware import ExtraDataToPOAMiddleware
 
 load_dotenv()
 
@@ -119,6 +120,8 @@ def builder_key():
 def web3_client() -> Web3:
     rpc = os.getenv("POLYGON_RPC_URL", DEFAULT_RPC)
     w3 = Web3(Web3.HTTPProvider(rpc))
+    # Polygon is a proof-of-authority chain: its block extraData is longer than web3 expects.
+    w3.middleware_onion.inject(ExtraDataToPOAMiddleware, layer=0)
     if not w3.is_connected():
         die(f"cannot reach the Polygon RPC at {urlsplit(rpc).netloc}")
     print(f"rpc host: {urlsplit(rpc).netloc}")
@@ -140,11 +143,24 @@ def derive_deposit_wallet(signer: str) -> str:
     return derive_beacon_deposit_wallet_address(signer, config.wallet_derivation)
 
 
+def environment():
+    """Production, with our RPC: the SDK's default RPC is blocked from helios."""
+    import dataclasses
+
+    from polymarket.environments import PRODUCTION, _create_environment
+
+    rpc = os.getenv("POLYGON_RPC_URL", DEFAULT_RPC)
+    config = dataclasses.replace(PRODUCTION._config, rpc_url=rpc)
+    return _create_environment(name=PRODUCTION.name, config=config)
+
+
 def secure_client():
     """An authenticated client for the deposit wallet. Deploys it if missing."""
     from polymarket import SecureClient
 
-    return SecureClient.create(private_key=private_key(), api_key=builder_key())
+    return SecureClient.create(
+        private_key=private_key(), api_key=builder_key(), environment=environment()
+    )
 
 
 def cmd_status(_args: argparse.Namespace) -> None:
