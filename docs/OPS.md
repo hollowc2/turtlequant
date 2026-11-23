@@ -496,3 +496,27 @@ unrelated and stays disconnected.
   stop the live bot, do not trade.
 - A 403 on `POST /order` is the one that leaves an order intent unreconciled
   (`[ORDER_AMBIGUOUS]`); it never reached the book, so resolve it as rejected.
+
+## Redeeming resolved live positions (deposit wallet)
+
+The live bot marks a resolved position `pending_redemption` and stops there; it cannot redeem from the deposit wallet. After a market resolves (Gamma confirms and the CTF reports its payout), on helios:
+
+```bash
+export PATH=$HOME/.local/bin:$PATH
+cd /opt/turtlequant-app && set -a && . ./.env && set +a
+uv run scripts/redeem_deposit_wallet.py list          # read-only; shows WIN / lost / open
+uv run scripts/redeem_deposit_wallet.py redeem --yes  # relayed, gasless; one tx per market
+```
+
+Then clear the claim from the bot's ledger, with the bot stopped (the state dir is root-owned, so run it in the bot's image):
+
+```bash
+docker stop -t 120 turtlequant-bot-live
+docker run --rm -v /opt/turtlequant/state/live-state:/app/state turtlequant:<release> \
+    python scripts/settle_redeemed.py --state-dir /app/state list
+docker run --rm -v /opt/turtlequant/state/live-state:/app/state turtlequant:<release> \
+    python scripts/settle_redeemed.py --state-dir /app/state settle <market_id> --yes
+docker compose -f docker-compose.live.yml -f releases/<release>/compose.live.yml up -d --no-build
+```
+
+Losing positions pay nothing: `redeem` skips them, and `settle` books the loss. `redeem_deposit_wallet.py` has only been run read-only so far; the first real redemption is the check on it, so watch the CLOB collateral line it prints.
