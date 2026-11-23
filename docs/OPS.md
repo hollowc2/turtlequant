@@ -508,14 +508,13 @@ uv run scripts/redeem_deposit_wallet.py list          # read-only; shows WIN / l
 uv run scripts/redeem_deposit_wallet.py redeem --yes  # relayed, gasless; one tx per market
 ```
 
-Then clear the claim from the bot's ledger, with the bot stopped (the state dir is root-owned, so run it in the bot's image):
+Then clear the claim from the bot's ledger, with the bot stopped (the state dir is root-owned, so run it in the bot's image; the mount supplies the script, which images built before 2026-11-23 don't contain):
 
 ```bash
 docker stop -t 120 turtlequant-bot-live
-docker run --rm -v /opt/turtlequant/state/live-state:/app/state turtlequant:<release> \
-    python scripts/settle_redeemed.py --state-dir /app/state list
-docker run --rm -v /opt/turtlequant/state/live-state:/app/state turtlequant:<release> \
-    python scripts/settle_redeemed.py --state-dir /app/state settle <market_id> --yes
+S="-v /opt/turtlequant/state/live-state:/app/state -v /opt/turtlequant-app/scripts/settle_redeemed.py:/app/scripts/settle_redeemed.py:ro"
+docker run --rm $S turtlequant:<release> python scripts/settle_redeemed.py --state-dir /app/state list
+docker run --rm $S turtlequant:<release> python scripts/settle_redeemed.py --state-dir /app/state settle <market_id> --yes
 docker compose -f docker-compose.live.yml -f releases/<release>/compose.live.yml up -d --no-build
 ```
 
