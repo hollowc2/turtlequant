@@ -12,6 +12,7 @@ from turtlequant.clob_execution import (
     OrderBook,
     OrderSide,
     _polymarket_env,
+    confirmed_fill,
     estimate_buy_fill,
     estimate_sell_fill,
     synthetic_book,
@@ -223,8 +224,8 @@ def test_live_sell_records_actual_partial_fill_from_clob_response():
         "success": True,
         "status": "matched",
         "orderID": "order-1",
-        "takingAmount": "4000000",
-        "makingAmount": "10000000",
+        "takingAmount": "4",
+        "makingAmount": "10",
     }
     client = ExecutionClient(mode="live", allow_live=True, clob_client=fake_client)
 
@@ -245,7 +246,7 @@ def test_live_buy_uses_confirmed_fixed_point_amounts_and_price_limit():
     fake_client = MagicMock()
     fake_client.create_and_post_market_order.return_value = {
         "success": True, "status": "matched", "orderID": "order-2",
-        "makingAmount": "9000000", "takingAmount": "20000000",
+        "makingAmount": "9", "takingAmount": "20",
     }
 
     result = ExecutionClient(mode="live", allow_live=True, clob_client=fake_client).buy_yes(
@@ -456,3 +457,34 @@ def test_collateral_balance_is_unknown_rather_than_guessed(response):
         fake_client.get_balance_allowance.return_value = response
 
     assert ExecutionClient(mode="live", allow_live=True, clob_client=fake_client).collateral_balance() is None
+
+
+# The first two live fills (2026-11-23, deposit wallet): the CLOB reports plain
+# decimals. Parsed as 6-decimal base units, $5.58 was booked as $0.00000558.
+_LIVE_BUY_NO = {
+    "errorMsg": "", "status": "matched", "success": True,
+    "makingAmount": "5.579999", "takingAmount": "7.246752",
+}
+_LIVE_BUY_YES = {
+    "errorMsg": "", "status": "matched", "success": True,
+    "makingAmount": "2.1", "takingAmount": "5",
+}
+
+
+@pytest.mark.parametrize(
+    ("raw", "requested_usd", "usd", "shares"),
+    [(_LIVE_BUY_NO, 5.58336567570974, 5.579999, 7.246752), (_LIVE_BUY_YES, 2.260031353503061, 2.1, 5.0)],
+)
+def test_live_buy_response_amounts_are_plain_decimals(raw, requested_usd, usd, shares):
+    fill = confirmed_fill(raw, OrderSide.BUY, requested_usd)
+
+    assert fill.filled_usd == pytest.approx(usd)
+    assert fill.filled_shares == pytest.approx(shares)
+    assert fill.avg_price == pytest.approx(usd / shares)
+
+
+def test_fill_amounts_in_base_units_are_refused_not_booked():
+    raw = {**_LIVE_BUY_NO, "makingAmount": "5579999", "takingAmount": "7246752"}
+
+    with pytest.raises(RuntimeError, match="amount units are unexpected"):
+        confirmed_fill(raw, OrderSide.BUY, 5.58)

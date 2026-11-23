@@ -17,6 +17,9 @@ logger = logging.getLogger(__name__)
 POLYMARKET_CLOB_HOST = "https://clob.polymarket.com"
 _BOOK_RETRIES = 2
 _AMOUNT_SCALE = Decimal("1000000")
+# A fill may round up a cent or so past the request; much more is a units error.
+_FILL_OVERSHOOT = 1.02
+_FILL_OVERSHOOT_SLACK = 0.01
 _BPS = Decimal("10000")
 _FEE_CACHE_TTL_SECS = 60 * 60
 
@@ -608,10 +611,19 @@ def _parse_order_response(
 ) -> FillEstimate:
     if _dict_get(raw, "success") is not True or str(_dict_get(raw, "status", "")).lower() != "matched":
         raise RuntimeError(_dict_get(raw, "errorMsg", "") or f"unconfirmed status={_dict_get(raw, 'status', None)}")
-    making = _scaled_amount(_dict_get(raw, "makingAmount", _dict_get(raw, "making_amount", None)))
-    taking = _scaled_amount(_dict_get(raw, "takingAmount", _dict_get(raw, "taking_amount", None)))
+    making = _fill_amount(_dict_get(raw, "makingAmount", _dict_get(raw, "making_amount", None)))
+    taking = _fill_amount(_dict_get(raw, "takingAmount", _dict_get(raw, "taking_amount", None)))
     if taking <= 0 or making <= 0:
         raise RuntimeError("matched order response has no positive fill amounts")
+    # What we give up can never exceed what we asked to spend. A larger number
+    # means the amounts are not in the units we parse them as, and booking them
+    # would misstate the position, so leave the order for reconciliation.
+    requested_giving = requested_usd if side == OrderSide.BUY else requested_shares
+    if making > requested_giving * _FILL_OVERSHOOT + _FILL_OVERSHOOT_SLACK:
+        raise RuntimeError(
+            f"matched order reports giving {making} against a request of {requested_giving}; "
+            "amount units are unexpected"
+        )
     if side == OrderSide.BUY:
         filled_usd = min(requested_usd, making)
         filled_shares = taking
@@ -649,11 +661,17 @@ def _dict_get(obj: Any, key: str, default: Any = None) -> Any:
     return getattr(obj, key, default)
 
 
-def _scaled_amount(value: Any) -> float:
+def _fill_amount(value: Any) -> float:
+    """A matched order's making/taking amount. The CLOB sends plain decimals
+    ("5.579999" dollars, "7.246752" shares), verified on the first live fills of
+    2026-11-23. Balance reads are the ones in 6-decimal base units."""
     try:
-        return float(Decimal(str(value)) / _AMOUNT_SCALE)
+        amount = float(Decimal(str(value)))
     except (InvalidOperation, TypeError, ValueError) as exc:
-        raise RuntimeError("invalid fixed-point fill amount") from exc
+        raise RuntimeError("invalid fill amount") from exc
+    if not math.isfinite(amount):
+        raise RuntimeError("invalid fill amount")
+    return amount
 
 
 def taker_fee(shares: float, price: float, fee_rate: float, exponent: float = 1.0) -> float:

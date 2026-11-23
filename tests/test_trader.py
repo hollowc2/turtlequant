@@ -828,7 +828,7 @@ def test_reconciled_range_buy_without_its_upper_strike_is_refused(tmp_path):
     from turtlequant.order_reconciliation import ReconciliationError, reconcile_intent
 
     executor = MagicMock()
-    executor.get_order.return_value = {"status": "matched", "makingAmount": "6000000", "takingAmount": "100000000"}
+    executor.get_order.return_value = {"status": "matched", "makingAmount": "6", "takingAmount": "100"}
     executor.get_trades.return_value = [{
         "taker_order_id": "o-1", "status": "TRADE_STATUS_CONFIRMED", "trader_side": "TAKER",
         "size": "100000000", "price": "0.06", "fee_rate_bps": "700",
@@ -867,7 +867,7 @@ class FillingLiveClob(FakeClob):
         shares = order_args.amount / self.asks[0][0]
         return {
             "success": True, "status": "matched", "orderID": f"o-{len(self.amounts)}",
-            "makingAmount": str(int(order_args.amount * 1_000_000)), "takingAmount": str(int(shares * 1_000_000)),
+            "makingAmount": str(order_args.amount), "takingAmount": str(shares),
         }
 
 

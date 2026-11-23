@@ -46,7 +46,7 @@ def test_recovery_rebuilds_confirmed_buy_from_broker_order(tmp_path):
     })
     ledger.submitted(intent, "order-1", {})
     broker = _Broker(
-        {"status": "matched", "makingAmount": "9000000", "takingAmount": "20000000"},
+        {"status": "matched", "makingAmount": "9", "takingAmount": "20"},
         [_trade("20000000", "0.45")],
     )
     positions = PositionManager(positions_file=tmp_path / "positions.json")
@@ -66,7 +66,7 @@ def test_recovery_applies_confirmed_sell_without_estimates(tmp_path):
     intent = ledger.pending("market", "token", "SELL", 20)
     ledger.submitted(intent, "order-1", {})
     broker = _Broker(
-        {"status": "matched", "makingAmount": "10000000", "takingAmount": "4000000"},
+        {"status": "matched", "makingAmount": "10", "takingAmount": "4"},
         [_trade("10000000", "0.4")],
     )
 
@@ -141,7 +141,7 @@ def test_recovery_fee_uses_market_fee_schedule_over_trade_base_fee(tmp_path):
             return {"t": [{"t": "token"}], "mts": 0.01, "fd": {"r": 0.07, "e": 1, "to": True}}
 
     broker = _BrokerWithMarketInfo(
-        {"status": "matched", "makingAmount": "9000000", "takingAmount": "20000000"},
+        {"status": "matched", "makingAmount": "9", "takingAmount": "20"},
         [_trade("20000000", "0.45", fee_rate_bps="1000")],  # base fee, not the taker rate
     )
     positions = PositionManager(positions_file=tmp_path / "positions.json")
@@ -178,7 +178,7 @@ def test_recovery_rebuilds_a_no_position_on_the_no_token(tmp_path):
     })
     ledger.submitted(intent, "order-1", {})
     broker = _Broker(
-        {"status": "matched", "makingAmount": "9000000", "takingAmount": "20000000"},
+        {"status": "matched", "makingAmount": "9", "takingAmount": "20"},
         [_trade("20000000", "0.45")],
     )
     positions = PositionManager(positions_file=tmp_path / "positions.json")
