@@ -85,6 +85,19 @@ Sources: <https://docs.polymarket.com/trading/deposit-wallets>,
   `transfer_erc20` accepts the EOA as recipient (phase 3), and the "order signer has to
   be the API key address" issue some users hit with type 3 (py-clob-client-v2 #77, #83).
 
+## Outcome (2026-11-23)
+
+Phases 1-5 are done and live is running on the deposit wallet (type 3, $10 cap).
+- Deploy, approvals, $1 fund and $1 withdraw passed; the full $101.61 was then moved in.
+- The CLOB accepted type-3 orders (`POST /order` 200): a BUY of 7.25 NO shares ($5.58) and
+  a BUY of 5 YES shares ($2.10), then a real SELL of the 5 YES shares ($2.35, `ev_exit`).
+- Bug found by the first fills: the CLOB returns `makingAmount`/`takingAmount` as plain
+  decimals, the parser divided by 1e6 and booked $0.00000558. Fixed in c9ddcf4
+  (`_fill_amount`, plus a guard that refuses a fill larger than the request). State was
+  repaired from backups `*.pre-scale-fix-20261123-151537`; release `fill-units-20261123`.
+- Still open: redemption of winning positions at resolution. The live bot has no
+  auto-redeem, and the deposit wallet needs a relayer call, not an EOA transaction.
+
 ## Phases
 
 Each phase ends with a check and a stop. Use throwaway amounts (**$1**) until phase 4.
