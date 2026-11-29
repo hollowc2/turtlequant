@@ -71,6 +71,11 @@ services:
       EXIT_RULE: "ev"
       # Read-only paired model evidence. Separate public-data worker; no orders.
       RESEARCH_CAPTURE: "true"
+      # Marks grew to ~65 MB/day with the wider universe, so the default 4
+      # backups kept only ~5 days: too short for any 7-90 day market entered
+      # under MIN_ENTRY_HOURS to resolve inside the window evaluate_models.py
+      # reads. 60 backups is ~2 months and ~4 GB.
+      MARKS_BACKUP_COUNT: "60"
     healthcheck:
       # Log written within 180s. Healthchecks use the shell, not python: a
       # python start costs ~50x the CPU and timed out on a starved host.

@@ -204,7 +204,7 @@ All of these are in the state directory.
 | `turtlequant-risk.json` | High-water mark, breaker, entry-gate state; live adds the last CLOB pUSD balance it read (`wallet_collateral_usd`, `wallet_balance_at`) | Bounded |
 | `turtlequant-history.jsonl` | Trade and ops events (`open`, `close`, `order`, `failed_order`, `entry_gate`, …), fsynced | One line per trade action |
 | `turtlequant-diagnostics.jsonl[.1-.3]` | Per-scan `scan_summary`, `signal_evaluation`, `shadow_quote` | Rotated at 64 MiB, 3 backups (`DIAGNOSTICS_MAX_BYTES`, `DIAGNOSTICS_BACKUP_COUNT`) |
-| `turtlequant-marks.jsonl[.1-.4]` | Every 15 min: each priced market's bid/ask plus legacy and smile probabilities (`market_marks`), used by `evaluate_models.py` | Rotated at 64 MiB, 4 backups, about 70 days at ~4.5 MB/day (`MARKS_MAX_BYTES`, `MARKS_BACKUP_COUNT`) |
+| `turtlequant-marks.jsonl[.1-.60]` | Every 15 min: each priced market's bid/ask plus legacy and smile probabilities (`market_marks`), used by `evaluate_models.py` | Rotated at 64 MiB. Compose keeps 60 backups (the code default is 4), about 2 months and ~4 GB at ~65 MB/day (`MARKS_MAX_BYTES`, `MARKS_BACKUP_COUNT`) |
 | `unclassified_markets.jsonl` | Each unparsed question, once, for parser review | Bounded by distinct questions |
 | `turtlequant-bot.log[.1-.5]` | Bot log | Rotated at 10 MiB |
 
