@@ -369,6 +369,31 @@ def test_partial_close_pnl_is_part_of_its_round_trip(tmp_path):
     assert families["turtlequant_win_rate"].samples[0].value == 0.0  # net loser, not a win
 
 
+def test_pnl_adjustment_corrects_its_closed_trade_once(tmp_path):
+    adjustment = (
+        '{"event":"pnl_adjustment","event_id":"fee-correction:m:147815","market_id":"m",'
+        '"original_pnl_base":77555,"corrected_pnl_base":225370,"pnl_delta_base":147815,'
+        '"nav_delta_base":147815,"ts":"2026-05-02T00:00:00+00:00"}\n'
+    )
+    (tmp_path / "turtlequant-history.jsonl").write_text(
+        '{"event":"open","market_id":"m","yes_price":0.4,"size_usd":2,"ts":"2026-05-01T00:00:00+00:00"}\n'
+        '{"event":"close","market_id":"m","asset":"btc","pnl":0.077555,"ts":"2026-05-01T02:00:00+00:00"}\n'
+        '{"event":"close","market_id":"n","asset":"btc","pnl":-0.5,"ts":"2026-05-01T03:00:00+00:00"}\n'
+        + adjustment + adjustment  # a replayed correction applies once
+        + '{"event":"pnl_adjustment","event_id":"orphan","market_id":"z","original_pnl_base":1,'
+        '"corrected_pnl_base":2,"pnl_delta_base":1}\n'
+        '{"event":"pnl_adjustment","event_id":"bad-delta","market_id":"n","original_pnl_base":-500000,'
+        '"corrected_pnl_base":0,"pnl_delta_base":1}\n'
+    )
+
+    families = _families(TurtleQuantCollector(str(tmp_path)))
+
+    assert _sample_value(families["turtlequant_closed_trades_total"]) == 2.0  # corrections are not trades
+    assert _sample_value(families["turtlequant_best_trade_pnl_usd"]) == pytest.approx(0.22537)
+    assert _sample_value(families["turtlequant_worst_trade_pnl_usd"]) == pytest.approx(-0.5)
+    assert _sample_value(families["turtlequant_closed_position_pnl_usd"], idx="1") == pytest.approx(0.22537)
+
+
 def test_asset_delta_gauge_reads_the_risk_file(tmp_path):
     (tmp_path / "turtlequant-risk.json").write_text(
         '{"high_water":1000,"asset_risk":{"btc":{"gross_usd":120.0,"delta_usd":-85.5}}}'
