@@ -412,6 +412,12 @@ docker compose -f docker-compose.live.yml up -d --build
 
 Both extend their shadow services, so they share the image, init, logging and healthchecks. Live changes only its state, wallet secrets, `STARTING_NAV` (100) and metrics label. `STARTING_NAV` applies only at the first start in an empty `live-state`: the bot then writes the positions file, and NAV comes from it afterwards.
 
+Since December 1 the live exporter does not run the host checkout's code. The override
+`releases/grafana-adjustments-20261201/compose.live.yml` mounts that release's frozen
+`src/` and `scripts/` instead, so it applies `pnl_adjustment` corrections to per-trade
+stats. Recreating the exporter without that override reverts it to the checkout. The
+release's `DEPLOYMENT.md` has the exact command. The shadow exporter still runs the checkout.
+
 The live exporter reads shadow's history (`PAIR_STATE_DIR`) only to pair each live fill with shadow's for the **Live vs Shadow** row. It gets no wallet secrets and never calls the wallet. The wallet balance it exports is the one the live bot reads once per scan and saves in `turtlequant-risk.json`. If a read fails, the last good balance stays and `turtlequant_wallet_balance_age_sec` grows.
 
 Then add a scrape job to `/opt/monitoring/prometheus.yml` and reload Prometheus:
