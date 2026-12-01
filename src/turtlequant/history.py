@@ -17,6 +17,7 @@ Two journals:
 from __future__ import annotations
 
 import json
+import math
 import os
 from collections.abc import Iterator
 from pathlib import Path
@@ -177,6 +178,19 @@ def _float(value: object, default: float = 0.0) -> float:
         return float(value)  # type: ignore[arg-type]
     except (TypeError, ValueError):
         return default
+
+
+def pnl_correction(event: dict[str, Any]) -> tuple[float, float]:
+    """(original, corrected) P&L of an audited ``pnl_adjustment`` event.
+
+    The correction replaces its closed trade's P&L; it is not an extra trade.
+    Raises ValueError when the recorded delta disagrees with the two values.
+    """
+    original = event["original_pnl_base"] / 1_000_000
+    corrected = event["corrected_pnl_base"] / 1_000_000
+    if not math.isclose(corrected - original, event["pnl_delta_base"] / 1_000_000, abs_tol=1e-9):
+        raise ValueError("P&L correction does not match its delta")
+    return original, corrected
 
 
 def effective_close_pnl(open_event: dict[str, Any] | None, close_event: dict[str, Any]) -> float:

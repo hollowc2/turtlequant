@@ -318,3 +318,66 @@ def test_inline_script_unchanged_by_live_section():
     plain = render_page(trades=[], open_positions=[], starting_nav=1000.0, generated_at=NOW)
     with_live = render_page(trades=[], open_positions=[], starting_nav=1000.0, generated_at=NOW, live=live)
     assert _inline_scripts(plain) == _inline_scripts(with_live)
+
+
+def test_fee_correction_updates_trade_once_without_counting_funding():
+    correction = {
+        "event": "pnl_adjustment", "event_id": "fee:m-1", "market_id": "m-1",
+        "original_pnl_base": 77555, "corrected_pnl_base": 225370, "pnl_delta_base": 147815,
+    }
+    events = [
+        _open("m-1", "2026-05-01T00:00:00+00:00"),
+        _close("m-1", "2026-05-01T06:00:00+00:00", 0.077555),
+        {"event": "capital_adjustment", "nav_delta_base": 1610000},
+        correction, correction.copy(),
+    ]
+    trades = build_closed_trades(events)
+    assert len(trades) == 1
+    assert trades[0].pnl == pytest.approx(0.225370)
+    assert events[1]["pnl"] == 0.077555  # source ledger remains intact
+    with pytest.raises(ValueError, match="one matching"):
+        build_closed_trades([*events[:2], {**correction, "market_id": "unknown"}])
+
+
+def test_live_mode_uses_only_live_money_for_summary_charts_and_strategy(tmp_path):
+    module = _load_generator()
+    shadow = tmp_path / "state"
+    for event in _history():
+        append_history(shadow, event)
+    live = shadow / "live-state"
+    _write_live(live, nav=103.489293, risk={"wallet_collateral_usd": 103.489293})
+    (live / "turtlequant-positions.json").write_text(json.dumps({
+        "nav": 103.489293, "total_pnl": 1.879293, "positions": [],
+    }))
+    events = [
+        _open("live-1", "2026-05-01T00:00:00+00:00", question="Only real money"),
+        _close("live-1", "2026-05-01T06:00:00+00:00", 0.077555),
+        _open("live-2", "2026-05-02T00:00:00+00:00", size=5.579999),
+        _close("live-2", "2026-05-03T00:00:00+00:00", 1.653923, price=1.0, reason="redeemed"),
+        {"event": "pnl_adjustment", "event_id": "fees:live-1", "market_id": "live-1",
+         "original_pnl_base": 77555, "corrected_pnl_base": 225370, "pnl_delta_base": 147815},
+    ]
+    for event in events:
+        append_history(live, event)
+    output = tmp_path / "site" / "index.html"
+    assert module.main(["--state-dir", str(live), "--mode", "live", "--output", str(output)]) == 0
+    page = output.read_text()
+    assert "Live track record" in page and "$103.49" in page and "+$1.88" in page
+    assert "$101.61" in page and "shadow" not in page.lower()
+    data = json.loads(re.search(r'id="chart-data">(.*?)</script>', page, re.DOTALL).group(1))
+    assert len(data["trades"]) == 2 and data["trades"][0]["question"] == "Only real money"
+    assert sum(t["pnl"] for t in data["trades"]) == pytest.approx(1.879293)
+    strategy = (output.parent / "strategy" / "index.html").read_text()
+    assert "Best live trade" in strategy and "Redeemed at" in strategy
+    assert "shadow" not in strategy.lower()
+    plain = render_page(trades=[], open_positions=[], starting_nav=1000, generated_at=NOW)
+    assert _inline_scripts(page) == _inline_scripts(plain)
+
+
+def test_missing_live_state_preserves_published_page(tmp_path):
+    module = _load_generator()
+    output = tmp_path / "index.html"
+    output.write_text("previous successful page")
+    assert module.main(["--state-dir", str(tmp_path / "missing"), "--mode", "live",
+                        "--output", str(output)]) == 1
+    assert output.read_text() == "previous successful page"

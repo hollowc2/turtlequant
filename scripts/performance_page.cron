@@ -1,5 +1,5 @@
 # TurtleQuant public performance page — hourly, at :07 past (crypto trades 24/7).
-# Writes https://billybitcoin.cloud/turtlequant/ from the shadow-mode state.
+# Writes https://billybitcoin.cloud/turtlequant/ from real-money live state only.
 #
 # Runs from /opt/turtlequant-app, the same checkout the bot's containers are built
 # from. The log lives in the checkout, outside the web root, because
@@ -7,4 +7,4 @@
 #
 # Install as billy (owns /var/www/billybitcoin.cloud/html; state files are world-readable):
 #   crontab -l 2>/dev/null | grep -v generate_performance_page | cat - scripts/performance_page.cron | crontab -
-7 * * * * cd /opt/turtlequant-app && /home/billy/.local/bin/uv run python scripts/generate_performance_page.py --state-dir /opt/turtlequant/state --mode shadow >> /opt/turtlequant-app/performance-page.log 2>&1
+7 * * * * cd /opt/turtlequant-app && /home/billy/.local/bin/uv run python scripts/generate_performance_page.py --state-dir /opt/turtlequant/state/live-state --mode live >> /opt/turtlequant-app/performance-page.log 2>&1

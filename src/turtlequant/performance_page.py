@@ -17,10 +17,10 @@ import html
 import json
 import math
 from collections.abc import Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Any
 
-from .history import effective_close_pnl
+from .history import effective_close_pnl, pnl_correction
 
 GITHUB_URL = "https://github.com/hollowc2/turtlequant"
 # Crypto markets trade every calendar day, so daily returns annualise over 365.
@@ -232,6 +232,24 @@ def build_closed_trades(events: list[dict[str, Any]]) -> list[ClosedTrade]:
                     outcome=str(opened.get("outcome") or event.get("outcome") or "YES"),
                 )
             )
+    # Corrections are audit events, not extra trades or external funding.
+    corrections: dict[str, dict[str, Any]] = {}
+    for event in events:
+        if event.get("event") != "pnl_adjustment":
+            continue
+        key = event["event_id"]
+        if key in corrections and corrections[key] != event:
+            raise ValueError("conflicting P&L correction")
+        corrections[key] = event
+    for event in corrections.values():
+        original, corrected = pnl_correction(event)
+        matches = [i for i, trade in enumerate(trades)
+                   if trade.market_id == str(event["market_id"])
+                   and math.isclose(trade.pnl, original, abs_tol=1e-9)]
+        if len(matches) != 1:
+            raise ValueError("P&L correction requires one matching closed trade")
+        index = matches[0]
+        trades[index] = replace(trades[index], pnl=corrected)
     trades.sort(key=lambda t: t.closed_at)
     return trades
 
@@ -664,7 +682,7 @@ def _live_section(live: LivePortfolio) -> str:
         if live.halt else ("Trading", "pos", "scanning every 60s")
     )
     tiles = "".join([
-        _tile("Marked NAV", _usd(marked), sub=f"{_usd(live.starting_nav, dp=0)} start · open marked to bid"),
+        _tile("Marked NAV", _usd(marked), sub=f"{_usd(live.starting_nav)} start · open marked to bid"),
         _tile("P&L Since Start", _usd(marked_pnl, signed=True), tone=_tone(marked_pnl),
               sub=_pct(marked_pnl / live.starting_nav * 100 if live.starting_nav > 0 else None, signed=True)),
         _tile("Realized", _usd(realized, signed=True), tone=_tone(realized),
@@ -757,7 +775,7 @@ def render_page(
 
     headline = "".join([
         _tile("Total P&L", _usd(stats.total_pnl, signed=True), tone=_tone(stats.total_pnl)),
-        _tile("Return", _pct(stats.return_pct, signed=True), tone=_tone(stats.return_pct), sub=f"on {_usd(stats.starting_nav, dp=0)} start"),
+        _tile("Return", _pct(stats.return_pct, signed=True), tone=_tone(stats.return_pct), sub=f"on {_usd(stats.starting_nav)} start"),
         _tile("NAV", _usd(stats.ending_nav), sub="realized"),
         _tile("Win Rate", _pct(stats.win_rate, dp=0), sub=f"{stats.wins}W · {stats.losses}L"),
         _tile("Profit Factor", "∞" if stats.profit_factor is None and stats.wins else _ratio(stats.profit_factor)),
@@ -791,7 +809,7 @@ def render_page(
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>TurtleQuant — {"Portfolio" if not root_href or run is None else html.escape(run.label)}</title>
-  <meta name="description" content="TurtleQuant prices Polymarket crypto markets as digital options and trades the edge. Live portfolio, shadow equity curve, drawdown and every trade.">
+  <meta name="description" content="TurtleQuant prices Polymarket crypto markets as digital options and trades the edge. {"Real-money portfolio, equity curve, drawdown and every live trade." if mode == "live" else "Live portfolio, shadow equity curve, drawdown and every trade."}">
   <link rel="preload" as="font" type="font/woff2" crossorigin href="/assets/fonts/inter-var-latin.woff2">
   <link rel="stylesheet" href="/assets/fonts.css">
   <script src="/assets/vendor/chart.umd.min.js"></script>
@@ -819,7 +837,7 @@ def render_page(
 {_live_section(live) if live is not None else ""}
   <header class="record-head">
     <div class="section-head">
-      <h2 id="h-record">{"Shadow track record" if live is not None else "Track record"}</h2>
+      <h2 id="h-record">{"Live track record" if mode == "live" else "Shadow track record" if live is not None else "Track record"}</h2>
       <span class="badge">{html.escape(badge)}</span>{'<span class="badge badge-archived">Archived</span>' if archived else ""}
     </div>
     <div class="sub">
@@ -904,7 +922,7 @@ def render_page(
   <section class="methodology">
     <h2>Methodology</h2>
     <ul>
-      <li>P&amp;L is realized and net of modeled taker fees. Entry and exit prices are the held token's prices (YES or NO, see Side) in cents.</li>
+      <li>P&amp;L is realized and net of {"recorded fees, including historical fee corrections. Deposits are excluded from trading profit" if mode == "live" else "modeled taker fees"}. Entry and exit prices are the held token's prices (YES or NO, see Side) in cents.</li>
       <li>Sharpe and Sortino are annualized (√365) from daily returns on realized NAV. Days with no closed trades count as 0%.</li>
       <li>Edge is model probability minus the executable ask at entry. Open-position marks use the last observed best bid, before exit fees; resolved markets use the resolution price.</li>
       <li>Profit factor is gross winning P&amp;L over gross losing P&amp;L. Payoff ratio is average win over average loss.</li>

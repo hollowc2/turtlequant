@@ -296,25 +296,30 @@ Check two things:
 `scripts/generate_performance_page.py` builds two pages and writes them straight into the site's web root.
 
 <https://billybitcoin.cloud/turtlequant/> shows:
-- **Live portfolio** (when `<state-dir>/live-state` has a positions file): marked NAV, realized and unrealized P&L, wallet cash from `turtlequant-risk.json`, entry-halt status, open positions and live trades. `--live-state-dir` points elsewhere; `--no-live` leaves it off.
-- **Shadow track record**: equity curve, drawdown, return distribution, trade metrics, open positions and the trade log. It covers the current run only. Runs archived by a state reset are not published.
+- **Live portfolio**: marked NAV, realized and unrealized P&L, wallet cash from `turtlequant-risk.json`, entry-halt status, open positions and live trades.
+- **Live track record**: equity curve, drawdown, return distribution and trade metrics from the real-money history only. Historical fee corrections are included in their original trades; external funding is excluded from profit. Archived runs and shadow performance are not published.
 
-<https://billybitcoin.cloud/turtlequant/strategy/> (`--strategy-dir`, default `<output dir>/strategy`) explains the strategy and has a pricing lab. Its rules come from the newest startup banner in the live bot's log (rotations included; the bot's defaults if none is found). The lab's markets come from the last `market_marks` record in shadow's `turtlequant-marks.jsonl`. All its behavior is in `strategy/strategy.js`, an external file, so editing it needs no CSP change.
+<https://billybitcoin.cloud/turtlequant/strategy/> (`--strategy-dir`, default `<output dir>/strategy`) explains the strategy and has a pricing lab. Its rules come from the newest startup banner in the live bot's log (rotations included; the bot's defaults if none is found). The lab's markets come from the last `market_marks` record in the selected live state directory. All its behavior is in `strategy/strategy.js`, an external file, so editing it needs no CSP change.
 
 It runs hourly from `billy`'s crontab, out of `/opt/turtlequant-app`.
+The December 1 live-only release uses the frozen generator under
+`/opt/turtlequant-app/releases/public-live-20261201`, with its `src` on
+`PYTHONPATH` and the host checkout's existing Python environment. Its deployment
+record and previous pages/crontab are retained there for rollback. Publishing
+the static pages requires no trading-bot or Nginx restart.
 
 ```bash
 cd /opt/turtlequant-app
 crontab -l 2>/dev/null | grep -v generate_performance_page | cat - scripts/performance_page.cron | crontab -
 
 # One-off run, or preview elsewhere
-uv run python scripts/generate_performance_page.py
-uv run python scripts/generate_performance_page.py --output /tmp/turtlequant/index.html
+uv run python scripts/generate_performance_page.py --state-dir /opt/turtlequant/state/live-state --mode live
+uv run python scripts/generate_performance_page.py --state-dir /opt/turtlequant/state/live-state --mode live --output /tmp/turtlequant/index.html
 ```
 
 **Log location.** The log is `/opt/turtlequant-app/performance-page.log`. It lives there because `/opt/turtlequant/state` is owned by root.
 
-**`--mode`** changes only the page badge (`shadow`, `paper` or `live`), and it must match `--state-dir`. To publish live results, use `--state-dir /opt/turtlequant/state/live-state --mode live`.
+**`--mode live`** uses `--state-dir` for the portfolio, wallet cash, charts, trade log, and strategy examples. It requires a live positions file and preserves the previous page if that file is absent. Production cron uses `--state-dir /opt/turtlequant/state/live-state --mode live`. Shadow/paper modes retain the optional separate live summary for local research previews.
 
 **CSP hash.** The main page's one inline script is allowed by its sha256 hash in the site's CSP, which lives in `deploy/nginx/snippets/security-headers.conf` in the billybitcoin.cloud repo. Data changes don't affect the hash, but **any edit to `_PAGE_SCRIPT` in `src/turtlequant/performance_page.py` does.** After such an edit:
 

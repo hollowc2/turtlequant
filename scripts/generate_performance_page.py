@@ -4,12 +4,12 @@
 Reads the bots' state files and writes two static pages. Run hourly from host
 cron (see scripts/performance_page.cron).
 
-- <output>: the live bot's portfolio (when <live-state-dir> has a positions
-  file) above the shadow run's track record.
+- <output>: with --mode live, only the real-money portfolio and track record
+  from --state-dir; otherwise the live summary above the shadow record.
 - <strategy-dir>/index.html and strategy.js: the strategy explainer, with rules
   from the live bot's startup banner and a lab seeded from the last scan.
 
-The track record shows only the current shadow run. A state reset moves the old
+The track record shows only the selected current run. A state reset moves the old
 files into <state-dir>/archive/<YYYYmmddTHHMMSSZ>/, and those runs are not published.
 
 Usage:
@@ -116,7 +116,9 @@ def generate(
     state = load_positions(state_dir)
     events = load_history(state_dir)
     trades = build_closed_trades(events)
-    live = load_live(live_dir) if live_dir is not None else None
+    live = load_live(state_dir) if mode == "live" else (load_live(live_dir) if live_dir is not None else None)
+    if mode == "live" and live is None:
+        raise ValueError("live performance requires an existing live positions file")
     generated_at = datetime.now(UTC)
     stamps = [ts for ts in (parse_ts(e.get("ts")) for e in events) if ts is not None]
     current = RunSummary(
@@ -139,9 +141,8 @@ def generate(
         live=live,
     ))
     if strategy_dir is not None:
-        # Rules from the bot that trades real money; marks from shadow, which
-        # prices the same board every scan.
-        rules_dir = live_dir if live is not None and live_dir is not None else state_dir
+        # In live mode every source comes from the real-money bot's state.
+        rules_dir = state_dir if mode == "live" else (live_dir if live is not None and live_dir is not None else state_dir)
         write_atomic(strategy_dir / "strategy.js", STRATEGY_JS)
         write_atomic(strategy_dir / "index.html", render_strategy_page(
             rules=load_bot_rules(rules_dir),
@@ -149,6 +150,7 @@ def generate(
             shadow_trades=trades,
             live_nav=live.nav if live is not None else None,
             generated_at=generated_at,
+            record_mode=mode,
         ))
     return len(trades)
 
@@ -161,7 +163,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         "--mode",
         choices=sorted(MODE_LABELS),
         default="shadow",
-        help="Labels the page; must match the state dir (shadow: /opt/turtlequant/state)",
+        help="Must match state dir; live uses that directory for the entire real-money portfolio",
     )
     parser.add_argument("--starting-nav", type=float, default=None, help="Override the derived starting NAV")
     parser.add_argument(
