@@ -71,6 +71,7 @@ class RiskControls:
     max_broker_failures: int = DEFAULT_MAX_BROKER_FAILURES
     broker_cooldown_secs: float = DEFAULT_BROKER_COOLDOWN_SECS
     data_degraded: str = field(default="", repr=False)  # in memory: last scan's error summary
+    redemption_ids: list[str] = field(default_factory=list)
 
     @property
     def path(self) -> Path:
@@ -111,6 +112,7 @@ class RiskControls:
                 dict(raw.get("asset_risk") or {}),
                 _optional_float(raw.get("wallet_collateral_usd")),
                 str(raw.get("wallet_balance_at", "")),
+                redemption_ids=list(raw.get("redemption_ids", [])),
                 **config,
             )
         except (OSError, ValueError, TypeError, KeyError) as exc:
@@ -234,6 +236,17 @@ class RiskControls:
             self.daily_realized_loss -= pnl
         self.save()
 
+    def apply_redemption(self, event: dict, equity: float) -> None:
+        if event["event_id"] in self.redemption_ids:
+            return
+        now = datetime.now(UTC)
+        self._roll_day(now)
+        if event["ts"][:10] == self.daily_loss_date and event["pnl"] < 0:
+            self.daily_realized_loss -= event["pnl"]
+        self.high_water = max(self.high_water, equity)
+        self.redemption_ids.append(event["event_id"])
+        self.save()
+
     def _roll_day(self, now: datetime) -> None:
         day = now.astimezone(UTC).date().isoformat()
         if self.daily_loss_date != day:
@@ -254,5 +267,7 @@ class RiskControls:
                 handle.flush()
                 os.fsync(handle.fileno())
             os.replace(tmp, self.path)
+            from .state_lock import fsync_directory
+            fsync_directory(self.state_dir)
         except OSError as exc:
             raise StatePersistenceError(f"risk state was not persisted: {exc}") from exc

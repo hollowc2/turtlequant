@@ -17,6 +17,7 @@ Two journals:
 from __future__ import annotations
 
 import json
+import math
 import os
 from collections.abc import Iterator
 from pathlib import Path
@@ -48,6 +49,36 @@ def append_history(state_dir: Path, entry: dict[str, Any]) -> None:
         history.write(line)
         history.flush()
         os.fsync(history.fileno())
+
+
+def append_history_once(state_dir: Path, event: dict) -> None:
+    """Project a durable outbox event, including recovery from a torn last line.
+
+    Requires the state writer lock. Atomic replacement keeps retry safe even if
+    the process dies while writing the history projection.
+    """
+    exists = any(e.get("event_id") == event["event_id"] for e in load_history(state_dir))
+    path = state_dir / HISTORY_JSONL
+    raw = path.read_bytes() if path.exists() else b""
+    if exists and (not raw or raw.endswith(b"\n")):
+        return
+    if raw and not raw.endswith(b"\n"):
+        tail = raw.rsplit(b"\n", 1)[-1]
+        try:
+            json.loads(tail)
+            raw += b"\n"
+        except ValueError:
+            raw = raw[:len(raw) - len(tail)]
+    tmp = path.with_suffix(".redemption.tmp")
+    with tmp.open("wb") as handle:
+        handle.write(raw)
+        if not exists:
+            handle.write(json.dumps(event, separators=(",", ":")).encode() + b"\n")
+        handle.flush()
+        os.fsync(handle.fileno())
+    os.replace(tmp, path)
+    from .state_lock import fsync_directory
+    fsync_directory(state_dir)
 
 
 def _append_diagnostic(
@@ -149,10 +180,23 @@ def _float(value: object, default: float = 0.0) -> float:
         return default
 
 
+def pnl_correction(event: dict[str, Any]) -> tuple[float, float]:
+    """(original, corrected) P&L of an audited ``pnl_adjustment`` event.
+
+    The correction replaces its closed trade's P&L; it is not an extra trade.
+    Raises ValueError when the recorded delta disagrees with the two values.
+    """
+    original = event["original_pnl_base"] / 1_000_000
+    corrected = event["corrected_pnl_base"] / 1_000_000
+    if not math.isclose(corrected - original, event["pnl_delta_base"] / 1_000_000, abs_tol=1e-9):
+        raise ValueError("P&L correction does not match its delta")
+    return original, corrected
+
+
 def effective_close_pnl(open_event: dict[str, Any] | None, close_event: dict[str, Any]) -> float:
     """Realised P&L of a close event, fee-adjusting legacy zero-P&L rows."""
     recorded = _float(close_event.get("pnl"))
-    if open_event is None or recorded != 0.0:
+    if open_event is None or recorded != 0.0 or "payout_base" in close_event:
         return recorded
     entry_price = _float(open_event.get("yes_price"))
     exit_price = _float(close_event.get("yes_price", close_event.get("exit_price")))

@@ -1,11 +1,9 @@
 from __future__ import annotations
 
 import importlib.util
-import json
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
-import pytest
 
 from turtlequant.position_manager import PositionManager, make_position
 
@@ -56,26 +54,20 @@ def test_settle_refuses_without_yes_and_changes_nothing(tmp_path):
     ).has_position("m-claim")
 
 
-def test_settle_books_the_win_and_records_a_redeemed_close(tmp_path):
+def test_legacy_settle_cannot_credit_an_unverified_claim(tmp_path):
     _state_with_claim(tmp_path, 1.0)
 
     assert (
         settle_redeemed.main(
             ["--state-dir", str(tmp_path), "settle", "m-claim", "--yes"]
         )
-        == 0
+        == 1
     )
 
     mgr = PositionManager(positions_file=tmp_path / "turtlequant-positions.json")
-    assert not mgr.has_position("m-claim")
-    assert mgr.total_pnl > 0
-    events = [
-        json.loads(line)
-        for line in (tmp_path / "turtlequant-history.jsonl").read_text().splitlines()
-    ]
-    assert events[-1]["event"] == "close"
-    assert events[-1]["reason"] == "redeemed"
-    assert events[-1]["pnl"] == pytest.approx(mgr.total_pnl)
+    assert mgr.has_position("m-claim")
+    assert mgr.total_pnl == 0
+    assert not (tmp_path / "turtlequant-history.jsonl").exists()
 
 
 def test_settle_refuses_a_position_that_is_not_pending(tmp_path):

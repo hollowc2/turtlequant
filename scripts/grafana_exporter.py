@@ -74,6 +74,7 @@ Usage:
 import argparse
 import json
 import logging
+import math
 import os
 import sqlite3
 import statistics
@@ -93,6 +94,7 @@ from turtlequant.history import (
     active_history_path,
     diagnostics_paths,
     effective_close_pnl,
+    pnl_correction,
     read_legacy_events,
 )
 from turtlequant.order_intents import TERMINAL_STATUSES
@@ -475,6 +477,7 @@ class HistoryStats:
         self.effective_close: list[dict] = []
         self._open_queues: dict[str, list[dict]] = {}
         self._partial_pnl: dict[str, float] = {}  # partial_close P&L awaiting its final close
+        self._pnl_adjustments: set[str] = set()  # applied pnl_adjustment event ids
         self.book_source_counts: dict[str, int] = {}
         self.vol_source_counts: dict[str, int] = {}
         self.shadow_counts: dict[str, int] = {}
@@ -531,6 +534,8 @@ class HistoryStats:
         elif kind == "close":
             self._add_close(event)
             self.realized_pnl += _safe_float(event.get("pnl"))
+        elif kind == "pnl_adjustment":
+            self._add_pnl_adjustment(event)
         elif kind == "order":
             side = str(event.get("side", "unknown"))
             _inc(self.order_counts, (side, str(event.get("status", "unknown"))))
@@ -592,6 +597,33 @@ class HistoryStats:
             else earlier + _safe_float(event.get("pnl"))
         )
         self.effective_close.append(close_event)
+
+    def _add_pnl_adjustment(self, event: dict) -> None:
+        """Replace a closed trade's P&L with its audited correction, once.
+
+        Mirrors the performance page, except that a correction it cannot place
+        is logged and skipped rather than taking the whole scrape down.
+        """
+        key = str(event.get("event_id", ""))
+        if key in self._pnl_adjustments:
+            return
+        try:
+            original, corrected = pnl_correction(event)
+        except (KeyError, TypeError, ValueError) as exc:
+            log.warning("skipping unreadable pnl_adjustment %s: %s", key, exc)
+            return
+        market_id = str(event.get("market_id", ""))
+        matches = [
+            close for close in self.effective_close
+            if str(close.get("market_id", "")) == market_id
+            and math.isclose(close["_effective_pnl"], original, abs_tol=1e-9)
+        ]
+        if len(matches) != 1:
+            log.warning("skipping pnl_adjustment %s: %d closed trades match", key, len(matches))
+            return
+        matches[0]["_effective_pnl"] = corrected
+        self._pnl_adjustments.add(key)
+        self.realized_pnl += corrected - original
 
     def recent_quality(self, now: float | None = None) -> dict[str, int]:
         """Shadow/scan counts inside the quality window, pruning older entries."""

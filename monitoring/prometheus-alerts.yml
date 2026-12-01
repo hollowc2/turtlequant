@@ -62,6 +62,15 @@ groups:
           summary: "[{{ $labels.strategy }}] TurtleQuant entries halted ({{ $labels.reason }})"
           description: "The marked-equity entry gate has blocked new positions for >15m. Exits still run. Inspect turtlequant_risk_drawdown_pct and the bot log ([ENTRY_HALTED])."
 
+      - alert: TurtleQuantLiveMarketDataStale
+        expr: turtlequant_entries_halted{strategy="turtlequant-live", reason="stale market data"} == 1
+        for: 2m
+        labels:
+          severity: critical
+        annotations:
+          summary: "TurtleQuant live market data unavailable"
+          description: "Live entries are blocked by stale market data. Check VPN connectivity and endpoint updates; position repricing may also be affected."
+
       - alert: TurtleQuantNavDrawdown
         expr: turtlequant_current_drawdown_pct{strategy=~"turtlequant|turtlequant-live"} > 0.15
         for: 15m

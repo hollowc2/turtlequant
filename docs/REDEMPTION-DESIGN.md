@@ -1,6 +1,6 @@
 # Design: on-chain redemption of resolved live positions
 
-Status: **draft for review, not implemented.** This design moves real funds.
+Status: **superseded historical draft**. See [REDEMPTION-OPERATIONS.md](REDEMPTION-OPERATIONS.md) for the implemented Deposit Wallet lifecycle and verified current contracts. The direct CTF/pUSD and legacy wallet paths below are not the deployed wallet mechanism.
 
 ## Problem
 

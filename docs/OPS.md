@@ -296,25 +296,30 @@ Check two things:
 `scripts/generate_performance_page.py` builds two pages and writes them straight into the site's web root.
 
 <https://billybitcoin.cloud/turtlequant/> shows:
-- **Live portfolio** (when `<state-dir>/live-state` has a positions file): marked NAV, realized and unrealized P&L, wallet cash from `turtlequant-risk.json`, entry-halt status, open positions and live trades. `--live-state-dir` points elsewhere; `--no-live` leaves it off.
-- **Shadow track record**: equity curve, drawdown, return distribution, trade metrics, open positions and the trade log. It covers the current run only. Runs archived by a state reset are not published.
+- **Live portfolio**: marked NAV, realized and unrealized P&L, wallet cash from `turtlequant-risk.json`, entry-halt status, open positions and live trades.
+- **Live track record**: equity curve, drawdown, return distribution and trade metrics from the real-money history only. Historical fee corrections are included in their original trades; external funding is excluded from profit. Archived runs and shadow performance are not published.
 
-<https://billybitcoin.cloud/turtlequant/strategy/> (`--strategy-dir`, default `<output dir>/strategy`) explains the strategy and has a pricing lab. Its rules come from the newest startup banner in the live bot's log (rotations included; the bot's defaults if none is found). The lab's markets come from the last `market_marks` record in shadow's `turtlequant-marks.jsonl`. All its behavior is in `strategy/strategy.js`, an external file, so editing it needs no CSP change.
+<https://billybitcoin.cloud/turtlequant/strategy/> (`--strategy-dir`, default `<output dir>/strategy`) explains the strategy and has a pricing lab. Its rules come from the newest startup banner in the live bot's log (rotations included; the bot's defaults if none is found). The lab's markets come from the last `market_marks` record in the selected live state directory. All its behavior is in `strategy/strategy.js`, an external file, so editing it needs no CSP change.
 
 It runs hourly from `billy`'s crontab, out of `/opt/turtlequant-app`.
+The December 1 live-only release uses the frozen generator under
+`/opt/turtlequant-app/releases/public-live-20261201`, with its `src` on
+`PYTHONPATH` and the host checkout's existing Python environment. Its deployment
+record and previous pages/crontab are retained there for rollback. Publishing
+the static pages requires no trading-bot or Nginx restart.
 
 ```bash
 cd /opt/turtlequant-app
 crontab -l 2>/dev/null | grep -v generate_performance_page | cat - scripts/performance_page.cron | crontab -
 
 # One-off run, or preview elsewhere
-uv run python scripts/generate_performance_page.py
-uv run python scripts/generate_performance_page.py --output /tmp/turtlequant/index.html
+uv run python scripts/generate_performance_page.py --state-dir /opt/turtlequant/state/live-state --mode live
+uv run python scripts/generate_performance_page.py --state-dir /opt/turtlequant/state/live-state --mode live --output /tmp/turtlequant/index.html
 ```
 
 **Log location.** The log is `/opt/turtlequant-app/performance-page.log`. It lives there because `/opt/turtlequant/state` is owned by root.
 
-**`--mode`** changes only the page badge (`shadow`, `paper` or `live`), and it must match `--state-dir`. To publish live results, use `--state-dir /opt/turtlequant/state/live-state --mode live`.
+**`--mode live`** uses `--state-dir` for the portfolio, wallet cash, charts, trade log, and strategy examples. It requires a live positions file and preserves the previous page if that file is absent. Production cron uses `--state-dir /opt/turtlequant/state/live-state --mode live`. Shadow/paper modes retain the optional separate live summary for local research previews.
 
 **CSP hash.** The main page's one inline script is allowed by its sha256 hash in the site's CSP, which lives in `deploy/nginx/snippets/security-headers.conf` in the billybitcoin.cloud repo. Data changes don't affect the hash, but **any edit to `_PAGE_SCRIPT` in `src/turtlequant/performance_page.py` does.** After such an edit:
 
@@ -406,6 +411,12 @@ docker compose -f docker-compose.live.yml up -d --build
 | `turtlequant-grafana-exporter-live` | `live-state`, and shadow's state at `/opt/turtlequant/shadow-state`, both read-only | `strategy="turtlequant-live"`, host port 8005 |
 
 Both extend their shadow services, so they share the image, init, logging and healthchecks. Live changes only its state, wallet secrets, `STARTING_NAV` (100) and metrics label. `STARTING_NAV` applies only at the first start in an empty `live-state`: the bot then writes the positions file, and NAV comes from it afterwards.
+
+Since December 1 the live exporter does not run the host checkout's code. The override
+`releases/grafana-adjustments-20261201/compose.live.yml` mounts that release's frozen
+`src/` and `scripts/` instead, so it applies `pnl_adjustment` corrections to per-trade
+stats. Recreating the exporter without that override reverts it to the checkout. The
+release's `DEPLOYMENT.md` has the exact command. The shadow exporter still runs the checkout.
 
 The live exporter reads shadow's history (`PAIR_STATE_DIR`) only to pair each live fill with shadow's for the **Live vs Shadow** row. It gets no wallet secrets and never calls the wallet. The wallet balance it exports is the one the live bot reads once per scan and saves in `turtlequant-risk.json`. If a read fails, the last good balance stays and `turtlequant_wallet_balance_age_sec` grows.
 
@@ -499,23 +510,7 @@ unrelated and stays disconnected.
 
 ## Redeeming resolved live positions (deposit wallet)
 
-The live bot marks a resolved position `pending_redemption` and stops there; it cannot redeem from the deposit wallet. After a market resolves (Gamma confirms and the CTF reports its payout), on helios:
-
-```bash
-export PATH=$HOME/.local/bin:$PATH
-cd /opt/turtlequant-app && set -a && . ./.env && set +a
-uv run scripts/redeem_deposit_wallet.py list          # read-only; shows WIN / lost / open
-uv run scripts/redeem_deposit_wallet.py redeem --yes  # relayed, gasless; one tx per market
-```
-
-Then clear the claim from the bot's ledger, with the bot stopped (the state dir is root-owned, so run it in the bot's image; the mount supplies the script, which images built before 2026-11-23 don't contain):
-
-```bash
-docker stop -t 120 turtlequant-bot-live
-S="-v /opt/turtlequant/state/live-state:/app/state -v /opt/turtlequant-app/scripts/settle_redeemed.py:/app/scripts/settle_redeemed.py:ro"
-docker run --rm $S turtlequant:<release> python scripts/settle_redeemed.py --state-dir /app/state list
-docker run --rm $S turtlequant:<release> python scripts/settle_redeemed.py --state-dir /app/state settle <market_id> --yes
-docker compose -f docker-compose.live.yml -f releases/<release>/compose.live.yml up -d --no-build
-```
-
-Losing positions pay nothing: `redeem` skips them, and `settle` books the loss. `redeem_deposit_wallet.py` has only been run read-only so far; the first real redemption is the check on it, so watch the CLOB collateral line it prints.
+Use [REDEMPTION-OPERATIONS.md](REDEMPTION-OPERATIONS.md) for the receipt-verified
+lifecycle, December 1 investigation, operator commands, and gated rollout/rollback.
+The old bulk sender and unverified `settle --yes` are disabled. Plan is read-only;
+reconcile updates only accounting; execute requires explicit transaction approval.

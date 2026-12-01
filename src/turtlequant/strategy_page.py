@@ -213,7 +213,7 @@ def _pct0(value: float) -> str:
     return f"{value * 100:.0f}%"
 
 
-def _best_trade_card(trades: list[ClosedTrade]) -> str:
+def _best_trade_card(trades: list[ClosedTrade], record_mode: str = "shadow") -> str:
     winners = [t for t in trades if t.pnl > 0]
     if not winners:
         return ""
@@ -224,14 +224,19 @@ def _best_trade_card(trades: list[ClosedTrade]) -> str:
     model = f"{best.model_prob_at_entry * 100:.0f}%" if best.model_prob_at_entry is not None else None
     ret = best.return_pct
     model_line = f" The model put it at <b>{model}</b>." if model else ""
+    exit_line = (
+        f"Redeemed at <b>{exit_}</b> on {best.closed_at.strftime('%b %-d')} after the market resolved."
+        if best.exit_reason in ("redeemed", "resolved") else
+        f"Sold at <b>{exit_}</b> on {best.closed_at.strftime('%b %-d')} when the bid paid more than the model's value."
+    )
     return f"""
   <section class="highlight" aria-labelledby="h-best">
-    <div class="eyebrow" id="h-best">Best shadow trade so far</div>
+    <div class="eyebrow" id="h-best">Best {html.escape(record_mode)} trade so far</div>
     <div class="highlight-body">
       <div>
         <div class="highlight-q">{html.escape(best.question)}</div>
         <p>Bought <b>{side}</b> at <b>{entry}</b> on {best.opened_at.strftime('%b %-d, %Y') if best.opened_at else '—'}.{model_line}
-        Sold at <b>{exit_}</b> on {best.closed_at.strftime('%b %-d')} when the bid paid more than the model's value.</p>
+        {exit_line}</p>
       </div>
       <div class="highlight-figs">
         <div><div class="label">Return</div><div class="value pos">{f"{ret:+.0f}%" if ret is not None else "—"}</div></div>
@@ -248,6 +253,7 @@ def render_strategy_page(
     shadow_trades: list[ClosedTrade],
     live_nav: float | None,
     generated_at: dt.datetime,
+    record_mode: str = "shadow",
 ) -> str:
     markets, default_market = lab_markets(marks, rules)
     as_of = parse_ts(marks.get("ts")) if marks else None
@@ -418,10 +424,10 @@ def render_strategy_page(
       <div class="stat"><div class="label">Stale data</div><div class="value">No entry</div><div class="sub">on old books or vol</div></div>
     </div>
   </section>
-{_best_trade_card(shadow_trades)}
+{_best_trade_card(shadow_trades, record_mode)}
   <p class="disclaimer">
     Rules on this page are read from {rules_source} each time it is built ({html.escape(stamp)}). The live account is
-    small and every order is capped; the longer record is the shadow run, which simulates fills against real order books.
+    small and every order is capped. {"All performance figures shown here come from real-money trades." if record_mode == "live" else "The longer record is the shadow run, which simulates fills against real order books."}
     This describes a trading experiment and is not investment advice.
   </p>
 </main>
