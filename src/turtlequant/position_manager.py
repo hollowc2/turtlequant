@@ -120,6 +120,7 @@ class PositionManager:
     persist: bool = True  # False (dry-run) keeps every change in memory only
     _positions: dict[str, Position] = field(default_factory=dict, repr=False)
     _recently_closed: dict[str, str] = field(default_factory=dict, repr=False)  # market_id -> ISO close time
+    redemption_events: dict[str, dict] = field(default_factory=dict, repr=False)
 
     def __post_init__(self) -> None:
         if self.current_nav <= 0:
@@ -388,6 +389,40 @@ class PositionManager:
             raise ValueError("resolution_price must be within [0, 1]")
         return self.close_position(market_id, resolution_price, reason="resolved", exit_fee_usd=0.0)
 
+    def apply_redemption(self, event: dict) -> dict:
+        """Commit claim removal, measured P&L and an outbox event in one rename.
+
+        The outbox is retained permanently: a crash before risk/history projection
+        must not lose the event or allow the payout to be applied again.
+        """
+        key = event["event_id"]
+        if key in self.redemption_events:
+            return self.redemption_events[key]
+        pos = self._positions[event["market_id"]]
+        if pos.status != "pending_redemption":
+            raise ValueError("claim must be pending redemption")
+        payout = event["payout_base"] / 1_000_000
+        fee = event["entry_fee_base"] / 1_000_000
+        if payout < 0 or fee < 0:
+            raise ValueError("negative payout/fee")
+        cost_base = round(pos.size_usd * 1_000_000)
+        if abs(pos.size_usd * 1_000_000 - cost_base) > 0.0001:
+            raise ValueError("claim cost has sub-base-unit precision")
+        pnl = (event["payout_base"] - cost_base - event["entry_fee_base"]) / 1_000_000
+        event = {**event, "pnl": pnl, "event": "close", "reason": "redeemed",
+                 "cost_basis_base": cost_base,
+                 "asset": pos.asset, "strike": pos.strike, "outcome": pos.outcome,
+                 "filled_shares": pos.token_size, "remaining_shares": 0.0,
+                 "complete": True, "resolution_price": pos.resolution_price,
+                 "yes_price": payout / pos.token_size}
+        self.current_nav += pnl
+        self.total_pnl += pnl
+        self._positions.pop(pos.market_id)
+        self._recently_closed[pos.market_id] = event["ts"]
+        self.redemption_events[key] = event
+        self._save()
+        return event
+
     def exit_decision(
         self,
         market_id: str,
@@ -509,6 +544,7 @@ class PositionManager:
         self.total_pnl = float(total_pnl)
         self._positions = loaded
         self._recently_closed = dict(recently_closed)
+        self.redemption_events = dict(data.get("redemption_events", {}))
 
     def _save(self) -> None:
         if not self.persist:
@@ -527,6 +563,7 @@ class PositionManager:
                 "updated_at": now.isoformat(),
                 "positions": [asdict(p) for p in self._positions.values()],
                 "recently_closed": self._recently_closed,
+                "redemption_events": self.redemption_events,
             }
             tmp_file = self.positions_file.with_name(
                 f".{self.positions_file.name}.{os.getpid()}.tmp"
@@ -537,6 +574,8 @@ class PositionManager:
                 f.flush()
                 os.fsync(f.fileno())
             os.replace(tmp_file, self.positions_file)
+            from .state_lock import fsync_directory
+            fsync_directory(self.positions_file.parent)
         except OSError as exc:
             raise StatePersistenceError("position state was not persisted; halt trading") from exc
 

@@ -499,23 +499,7 @@ unrelated and stays disconnected.
 
 ## Redeeming resolved live positions (deposit wallet)
 
-The live bot marks a resolved position `pending_redemption` and stops there; it cannot redeem from the deposit wallet. After a market resolves (Gamma confirms and the CTF reports its payout), on helios:
-
-```bash
-export PATH=$HOME/.local/bin:$PATH
-cd /opt/turtlequant-app && set -a && . ./.env && set +a
-uv run scripts/redeem_deposit_wallet.py list          # read-only; shows WIN / lost / open
-uv run scripts/redeem_deposit_wallet.py redeem --yes  # relayed, gasless; one tx per market
-```
-
-Then clear the claim from the bot's ledger, with the bot stopped (the state dir is root-owned, so run it in the bot's image; the mount supplies the script, which images built before 2026-11-23 don't contain):
-
-```bash
-docker stop -t 120 turtlequant-bot-live
-S="-v /opt/turtlequant/state/live-state:/app/state -v /opt/turtlequant-app/scripts/settle_redeemed.py:/app/scripts/settle_redeemed.py:ro"
-docker run --rm $S turtlequant:<release> python scripts/settle_redeemed.py --state-dir /app/state list
-docker run --rm $S turtlequant:<release> python scripts/settle_redeemed.py --state-dir /app/state settle <market_id> --yes
-docker compose -f docker-compose.live.yml -f releases/<release>/compose.live.yml up -d --no-build
-```
-
-Losing positions pay nothing: `redeem` skips them, and `settle` books the loss. `redeem_deposit_wallet.py` has only been run read-only so far; the first real redemption is the check on it, so watch the CLOB collateral line it prints.
+Use [REDEMPTION-OPERATIONS.md](REDEMPTION-OPERATIONS.md) for the receipt-verified
+lifecycle, December 1 investigation, operator commands, and gated rollout/rollback.
+The old bulk sender and unverified `settle --yes` are disabled. Plan is read-only;
+reconcile updates only accounting; execute requires explicit transaction approval.

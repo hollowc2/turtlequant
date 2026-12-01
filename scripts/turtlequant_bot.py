@@ -387,7 +387,11 @@ def main() -> None:
         parser.add_argument(
             flag, type=float, default=float(os.getenv(env, str(default))), metavar="FLOAT", help=help_text
         )
+    parser.add_argument("--auto-redeem", action="store_true",
+                        help="Authorize relayed redemption submissions (live only; default off)")
     args = parser.parse_args()
+    if args.auto_redeem and not args.live:
+        parser.error("--auto-redeem requires --live")
 
     # Validate mode
     if (
@@ -425,6 +429,9 @@ def main() -> None:
     # State directory
     state_dir = args.state_dir
     state_dir.mkdir(parents=True, exist_ok=True)
+    from turtlequant.state_lock import StateLock
+    # Keep the handle alive until process exit. Read-only dry-runs do not lock.
+    _state_lock = StateLock(state_dir) if not args.dry_run else None
 
     # Components
     scanner = MarketScanner(
@@ -480,6 +487,12 @@ def main() -> None:
         from turtlequant.research_capture import ResearchCapture
         research = ResearchCapture(state_dir)
 
+    redemptions = None
+    if execution_mode == "live" and persist:
+        from turtlequant.redemption import RedemptionLifecycle
+        from turtlequant.redemption_chain import DepositWalletChain
+        redemptions = RedemptionLifecycle(state_dir, pos_mgr, risk_controls, DepositWalletChain(state_dir))
+
     trader = Trader(
         TraderConfig(
             execution_mode=execution_mode,
@@ -513,6 +526,8 @@ def main() -> None:
         risk=risk_controls,
         executor=executor,
         intents=intent_ledger,
+        redemptions=redemptions,
+        auto_redeem=args.auto_redeem,
         notify_entry=lambda pos, **kw: notifier.submit(notify_entry, discord, pos, **kw),
         notify_exit=lambda pos, price, pnl, reason: notifier.submit(
             notify_exit, discord, pos, price, pnl, reason

@@ -272,6 +272,8 @@ class Trader:
         notify_exit: Callable[..., Any] | None = None,
         running: Callable[[], bool] = lambda: True,
         research_submit: Callable[[dict[str, object]], Any] | None = None,
+        redemptions=None,
+        auto_redeem: bool = False,
     ) -> None:
         self.config = config
         self.state_dir = state_dir
@@ -286,6 +288,8 @@ class Trader:
         self.notify_exit = notify_exit or (lambda *_a, **_k: None)
         self.running = running
         self.research_submit = research_submit
+        self.redemptions = redemptions
+        self.auto_redeem = auto_redeem
         self.reprice_errors = 0  # data-plane errors since the last scan summary
         self.synthetic_exits_held = 0  # exits refused on a fallback book since the last scan summary
         self.below_min_exits_logged: set[str] = set()  # markets whose exit is held below the minimum
@@ -551,8 +555,8 @@ class Trader:
             )
             return
         if self.live:
-            # Live payouts only exist once the CTF redemption lands; until that
-            # is automated, hold the claim as pending.
+            # Confirmed receipts, including external AutoRedeemer payouts, are
+            # reconciled separately from Gamma resolution. Submission is opt-in.
             if pos.status != "pending_redemption":
                 logger.info(
                     "[PENDING_REDEMPTION] %s K=%.0f exp=%s resolved=%.4f",
@@ -569,6 +573,9 @@ class Trader:
                         "ts": _now_iso(),
                     }
                 )
+            if self.redemptions is not None and self.config.persist:
+                results = self.redemptions.run(execute=self.auto_redeem, market_id=pos.market_id)
+                logger.info("[REDEMPTION] %s", results)
             return
         if self.config.dry_run:
             logger.info("[RESOLVED] %s would settle at %.4f (dry-run)", pos.market_id[:16], resolved_price)

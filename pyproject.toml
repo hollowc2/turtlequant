@@ -9,6 +9,8 @@ dependencies = [
     "python-dateutil>=2.9.0",
     "prometheus-client>=0.21.0",
     "py-clob-client-v2>=1.0.1",
+    "eth-account>=0.13.7",
+    "eth-abi>=5.2.0",
     "pillow>=12.0.0",
 ]
 
