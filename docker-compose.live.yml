@@ -8,7 +8,7 @@
 # its shadow counterpart (init, logging, healthcheck) and changes only what
 # live needs: its own state, the wallet secrets and its own metrics label.
 #
-# The live bot's traffic, and only its, leaves through a Portugal VPN (the
+# The live bot's traffic, and only its, leaves through a Portugal or Austria VPN (the
 # turtlequant-vpn container below). Polymarket rejects order placement from
 # helios's own address (Paris, FR); reads such as books and balances still work.
 # Shadow and the other bots on helios keep the host's connection.
@@ -30,13 +30,26 @@ services:
       - NET_ADMIN
     devices:
       - /dev/net/tun:/dev/net/tun
+    volumes:
+      # Preserve refreshed endpoints across container recreation.
+      - /opt/turtlequant-app/vpn-state:/gluetun
+    healthcheck:
+      # The upstream check can report healthy while OpenVPN is reconnecting.
+      test: ["CMD-SHELL", "ip link show tun0 >/dev/null 2>&1 && /gluetun-entrypoint healthcheck"]
+      interval: 10s
+      timeout: 5s
+      retries: 3
+      start_period: 30s
     environment:
       VPN_SERVICE_PROVIDER: "private internet access"
       VPN_TYPE: "openvpn"
       # PIA account (not a Polymarket secret), set in /opt/turtlequant-app/.env.
       OPENVPN_USER: "${PIA_USERNAME:-}"
       OPENVPN_PASSWORD: "${PIA_PASSWORD:-}"
-      SERVER_REGIONS: "${PIA_REGION:-Portugal}"
+      # Shared reconnect pool; region order does not express priority.
+      SERVER_REGIONS: "${PIA_REGION:-Portugal,Austria}"
+      # Upstream disables endpoint updates by default. Refresh every 15 days.
+      UPDATER_PERIOD: "360h"
       TZ: "UTC"
 
   turtlequant-bot-live:
