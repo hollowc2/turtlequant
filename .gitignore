@@ -10,3 +10,6 @@ dist/
 .ruff_cache/
 performance-page.log
 checkpoints/
+# helios-only runtime dirs: frozen release bundles and gluetun's endpoint cache
+/releases/
+/vpn-state/
