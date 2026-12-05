@@ -16,7 +16,7 @@ conflicts with `py-clob-client-v2` (the bot's dependency); never add it to the
 bot's pyproject.
 
 Subcommands (all idempotent; every money mover needs --yes):
-    status                      addresses, deployed?, balances. No Builder key.
+    status                      addresses, deployed?, balances, v1/v2 approvals. No Builder key.
     deploy                      deploy the wallet through the relayer (gasless).
     fund --usd 1 --yes          pUSD transfer EOA -> deposit wallet (EOA pays POL).
     approve --yes               set the missing trading approvals (gasless).
@@ -48,6 +48,53 @@ load_dotenv()
 
 PUSD = "0xC011a7E12a19f7B1f670d46F03B03f3342E82DFB"
 PUSD_DECIMALS = 6
+CTF = "0x4D97DCd97eC945f40cF65F87097ACe5EA0476045"
+POSITION_MANAGER = "0x006F54F7f9A22e0000CC2AB60031000000ae9fEF"
+EXCHANGE_V2 = "0xE111180000d2663C0091e4f400237545B87B996B"
+NEG_RISK_EXCHANGE_V2 = "0xe2222d279d744050d28e00520010520000310F59"
+EXCHANGE_V3 = "0xe3333700cA9d93003F00f0F71f8515005F6c00Aa"
+ROUTER = "0x12121212006e4CD160D18e3f00711DA5c3372600"
+CTF_ADAPTER = "0xAdA100Db00Ca00073811820692005400218FcE1f"
+AUTO_REDEEMER = "0xa1200000d0002264C9a1698e001292D00E1b00af"
+# What the bot needs, per docs.polymarket.com/migrate/polymarket-v2. CTF (v1)
+# markets trade on the V2 exchanges; Protocol V2 markets trade on ExchangeV3,
+# hold positions in PositionManager and redeem through Router or AutoRedeemer.
+PUSD_SPENDERS = (
+    ("CTF exchange (v1 BUY)", EXCHANGE_V2),
+    ("neg-risk exchange (v1 BUY)", NEG_RISK_EXCHANGE_V2),
+    ("ExchangeV3 (v2 BUY)", EXCHANGE_V3),
+)
+OPERATORS = (
+    ("CTF", CTF, "CTF exchange (v1 SELL)", EXCHANGE_V2),
+    ("CTF", CTF, "neg-risk exchange (v1 SELL)", NEG_RISK_EXCHANGE_V2),
+    ("CTF", CTF, "CTF adapter (v1 redeem)", CTF_ADAPTER),
+    ("CTF", CTF, "AutoRedeemer (v1 auto-redeem)", AUTO_REDEEMER),
+    ("PositionManager", POSITION_MANAGER, "ExchangeV3 (v2 SELL)", EXCHANGE_V3),
+    ("PositionManager", POSITION_MANAGER, "Router (v2 redeem)", ROUTER),
+    ("PositionManager", POSITION_MANAGER, "AutoRedeemer (v2 auto-redeem)", AUTO_REDEEMER),
+)
+APPROVAL_ABI = [
+    {
+        "name": "allowance",
+        "type": "function",
+        "stateMutability": "view",
+        "inputs": [
+            {"name": "owner", "type": "address"},
+            {"name": "spender", "type": "address"},
+        ],
+        "outputs": [{"name": "", "type": "uint256"}],
+    },
+    {
+        "name": "isApprovedForAll",
+        "type": "function",
+        "stateMutability": "view",
+        "inputs": [
+            {"name": "owner", "type": "address"},
+            {"name": "operator", "type": "address"},
+        ],
+        "outputs": [{"name": "", "type": "bool"}],
+    },
+]
 DEFAULT_RPC = "https://polygon-bor-rpc.publicnode.com"
 # A typo in --usd must not move the wallet's whole balance by accident.
 DEFAULT_MAX_USD = 5.0
@@ -174,6 +221,27 @@ def cmd_status(_args: argparse.Namespace) -> None:
     print(f"EOA pUSD:       ${base_to_usd(pusd_balance(w3, signer)):.6f}")
     print(f"wallet pUSD:    ${base_to_usd(pusd_balance(w3, wallet)):.6f}")
     print(f"EOA POL:        {w3.from_wei(w3.eth.get_balance(signer), 'ether'):.4f}")
+    if code:
+        print_approvals(w3, wallet)
+
+
+def print_approvals(w3: Web3, wallet: str) -> None:
+    """Read-only: the deposit wallet's trading and redemption approvals."""
+    owner = Web3.to_checksum_address(wallet)
+    pusd = w3.eth.contract(address=Web3.to_checksum_address(PUSD), abi=APPROVAL_ABI)
+    missing = []
+    for label, spender in PUSD_SPENDERS:
+        allowance = pusd.functions.allowance(owner, Web3.to_checksum_address(spender)).call()
+        print(f"pUSD allowance -> {label}: {'max' if allowance >= 2**255 else base_to_usd(allowance)}")
+        if allowance == 0:
+            missing.append(label)
+    for ledger_name, ledger, label, operator in OPERATORS:
+        token = w3.eth.contract(address=Web3.to_checksum_address(ledger), abi=APPROVAL_ABI)
+        approved = token.functions.isApprovedForAll(owner, Web3.to_checksum_address(operator)).call()
+        print(f"{ledger_name} operator -> {label}: {approved}")
+        if not approved:
+            missing.append(label)
+    print(f"missing approvals: {missing or 'none'}")
 
 
 def cmd_deploy(_args: argparse.Namespace) -> None:
