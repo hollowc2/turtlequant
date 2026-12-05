@@ -19,6 +19,47 @@ from turtlequant.clob_execution import (
     taker_fee,
 )
 
+# Compact market info as GET /clob-markets/{condition_id} returned it on
+# 2026-12-05: a v1 market the bot has filled on, and the v2 market whose first
+# order was rejected for signing against the wrong exchange.
+_V1_CONDITION = "0x024b68f77bfc019341ee3db8f57c103334e4b9430bba4746d8c94aafd8b36fee"
+_V1_MARKET_INFO = {
+    "r": {"moas": 4},
+    "t": [
+        {"t": "9894510651052373088408067031031513212801618531203062911959630395716258202132", "o": "Yes"},
+        {"t": "20326394798700413571801660749437036272627203479853632032510011746755865615562", "o": "No"},
+    ],
+    "c": _V1_CONDITION, "mos": 5, "mts": 0.001, "mbf": 1000, "tbf": 1000,
+    "cbos": True, "aot": "2025-11-24T19:06:53Z", "ibce": True, "fd": {"r": 0.01, "e": 1, "to": True}, "v": "v1",
+}
+_V2_CONDITION = "0x01e366d7e03ffc550146d7d19aafdf6aec000000000000000000000000000000"
+_V2_YES = "854096930420141218589331824312116127302630407808499275553804823306319167488"
+_V2_MARKET_INFO = {
+    "r": {"mi": 50, "ma": 4.5, "moas": 30},
+    "t": [
+        {"t": _V2_YES, "o": "Yes"},
+        {"t": "854096930420141218589331824312116127302630407808499275553804823306319167489", "o": "No"},
+    ],
+    "c": _V2_CONDITION, "mos": 5, "mts": 0.01, "mbf": 1000, "tbf": 1000, "ao": True,
+    "cbos": True, "aot": "2026-12-03T17:17:08Z", "ibce": True, "fd": {"r": 0.01, "e": 1, "to": True}, "v": "v2",
+}
+# The CLOB's answer to that order, verbatim from the live history (2026-12-03).
+_BAD_SIGNATURE = "invalid POLY_1271 signature: signature does not match order hash"
+
+
+def _live_clob(market_info=None) -> MagicMock:
+    client = MagicMock()
+    client.get_clob_market_info.return_value = _V1_MARKET_INFO if market_info is None else market_info
+    return client
+
+
+class _PolyApiError(Exception):
+    """Shaped like py_clob_client_v2's PolyApiException: an HTTP status, or None for a network error."""
+
+    def __init__(self, status_code, error_message):
+        super().__init__(f"PolyApiException[status_code={status_code}, error_message={error_message}]")
+        self.status_code = status_code
+
 
 def test_buy_fill_uses_ask_depth_and_reports_partial():
     book = OrderBook(
@@ -219,7 +260,7 @@ def test_live_sell_records_actual_partial_fill_from_clob_response():
         bids=[BookLevel(0.40, 10), BookLevel(0.38, 10)],
         asks=[BookLevel(0.45, 100)],
     )
-    fake_client = MagicMock()
+    fake_client = _live_clob()
     fake_client.create_and_post_market_order.return_value = {
         "success": True,
         "status": "matched",
@@ -229,7 +270,7 @@ def test_live_sell_records_actual_partial_fill_from_clob_response():
     }
     client = ExecutionClient(mode="live", allow_live=True, clob_client=fake_client)
 
-    result = client.sell_yes("yes", 25.0, book)
+    result = client.sell_yes("yes", 25.0, book, condition_id=_V1_CONDITION)
 
     assert result.side == OrderSide.SELL
     assert result.success is True
@@ -243,14 +284,14 @@ def test_live_sell_records_actual_partial_fill_from_clob_response():
 
 def test_live_buy_uses_confirmed_fixed_point_amounts_and_price_limit():
     book = OrderBook(token_id="yes", bids=[BookLevel(0.40, 100)], asks=[BookLevel(0.45, 100)])
-    fake_client = MagicMock()
+    fake_client = _live_clob()
     fake_client.create_and_post_market_order.return_value = {
         "success": True, "status": "matched", "orderID": "order-2",
         "makingAmount": "9", "takingAmount": "20",
     }
 
     result = ExecutionClient(mode="live", allow_live=True, clob_client=fake_client).buy_yes(
-        "yes", 10.0, book, max_price=0.50
+        "yes", 10.0, book, max_price=0.50, condition_id=_V1_CONDITION
     )
 
     assert (result.success, result.filled_usd, result.filled_shares, result.avg_price) == (True, 9.0, 20.0, 0.45)
@@ -259,11 +300,11 @@ def test_live_buy_uses_confirmed_fixed_point_amounts_and_price_limit():
 
 def test_live_ambiguous_response_never_uses_estimated_fill():
     book = OrderBook(token_id="yes", bids=[BookLevel(0.40, 100)], asks=[BookLevel(0.45, 100)])
-    fake_client = MagicMock()
+    fake_client = _live_clob()
     fake_client.create_and_post_market_order.return_value = {"success": True, "status": "delayed"}
 
     result = ExecutionClient(mode="live", allow_live=True, clob_client=fake_client).buy_yes(
-        "yes", 10.0, book, max_price=0.50
+        "yes", 10.0, book, max_price=0.50, condition_id=_V1_CONDITION
     )
 
     assert result.status == "pending_reconciliation"
@@ -394,11 +435,11 @@ def test_live_pre_send_rejection_is_not_a_broker_failure():
 
 def test_live_submission_exception_is_an_ambiguous_broker_failure():
     book = OrderBook(token_id="yes", bids=[BookLevel(0.40, 100)], asks=[BookLevel(0.45, 100)])
-    fake_client = MagicMock()
+    fake_client = _live_clob()
     fake_client.create_and_post_market_order.side_effect = TimeoutError("read timed out")
 
     result = ExecutionClient(mode="live", allow_live=True, clob_client=fake_client).buy_yes(
-        "yes", 10.0, book, max_price=0.50
+        "yes", 10.0, book, max_price=0.50, condition_id=_V1_CONDITION
     )
 
     assert result.status == "pending_reconciliation"
@@ -488,3 +529,149 @@ def test_fill_amounts_in_base_units_are_refused_not_booked():
 
     with pytest.raises(RuntimeError, match="amount units are unexpected"):
         confirmed_fill(raw, OrderSide.BUY, 5.58)
+
+
+def _matched():
+    return {"success": True, "status": "matched", "orderID": "o-1", "makingAmount": "9", "takingAmount": "20"}
+
+
+def test_v1_market_order_is_signed_by_token_id():
+    book = OrderBook(token_id="yes", bids=[BookLevel(0.40, 100)], asks=[BookLevel(0.45, 100)])
+    fake_client = _live_clob(_V1_MARKET_INFO)
+    fake_client.create_and_post_market_order.return_value = _matched()
+
+    ExecutionClient(mode="live", allow_live=True, clob_client=fake_client).buy_yes(
+        "yes", 10.0, book, max_price=0.50, condition_id=_V1_CONDITION
+    )
+
+    order_args = fake_client.create_and_post_market_order.call_args.kwargs["order_args"]
+    assert (order_args.token_id, order_args.position_id) == ("yes", None)
+
+
+@pytest.mark.parametrize("side", ["buy", "sell"])
+def test_v2_market_order_is_signed_by_position_id_for_exchange_v3(side):
+    from py_clob_client_v2.order_builder.helpers import _resolve_order_routing
+
+    book = OrderBook(token_id=_V2_YES, bids=[BookLevel(0.85, 100)], asks=[BookLevel(0.89, 100)])
+    fake_client = _live_clob(_V2_MARKET_INFO)
+    fake_client.create_and_post_market_order.return_value = _matched()
+    client = ExecutionClient(mode="live", allow_live=True, clob_client=fake_client)
+
+    if side == "buy":
+        client.buy_yes(_V2_YES, 10.0, book, max_price=0.95, condition_id=_V2_CONDITION)
+    else:
+        client.sell_yes(_V2_YES, 10.0, book, condition_id=_V2_CONDITION)
+
+    order_args = fake_client.create_and_post_market_order.call_args.kwargs["order_args"]
+    assert (order_args.token_id, order_args.position_id) == (None, _V2_YES)
+    # The SDK's own routing: a position_id selects Exchange V3 whatever the global version.
+    assert _resolve_order_routing(order_args, 2) == (_V2_YES, 3)
+
+
+@pytest.mark.parametrize(
+    ("market_info", "condition_id"),
+    [
+        ({**_V1_MARKET_INFO, "v": "v3"}, _V1_CONDITION),
+        ({k: v for k, v in _V1_MARKET_INFO.items() if k != "v"}, _V1_CONDITION),
+        (_V1_MARKET_INFO, ""),
+    ],
+    ids=["unknown-version", "no-version", "no-condition-id"],
+)
+def test_order_on_a_market_of_unknown_version_is_not_signed(market_info, condition_id):
+    book = OrderBook(token_id="yes", bids=[BookLevel(0.40, 100)], asks=[BookLevel(0.45, 100)])
+    fake_client = _live_clob(market_info)
+
+    result = ExecutionClient(mode="live", allow_live=True, clob_client=fake_client).buy_yes(
+        "yes", 10.0, book, max_price=0.50, condition_id=condition_id
+    )
+
+    fake_client.create_and_post_market_order.assert_not_called()
+    assert "unknown CLOB market version" in result.error
+    assert (result.sent, result.broker_failure) == (False, False)
+
+
+def test_order_when_market_info_lookup_fails_is_not_signed():
+    book = OrderBook(token_id="yes", bids=[BookLevel(0.40, 100)], asks=[BookLevel(0.45, 100)])
+    fake_client = _live_clob()
+    fake_client.get_clob_market_info.side_effect = _PolyApiError(None, "Request exception!")
+
+    result = ExecutionClient(mode="live", allow_live=True, clob_client=fake_client).buy_yes(
+        "yes", 10.0, book, max_price=0.50, condition_id=_V1_CONDITION
+    )
+
+    fake_client.create_and_post_market_order.assert_not_called()
+    assert result.sent is False
+
+
+def test_market_version_and_fee_share_one_market_info_lookup():
+    calls = []
+    fake_client = MagicMock(spec=[])
+    fake_client.get_clob_market_info = lambda cid: calls.append(cid) or _V2_MARKET_INFO
+    client = ExecutionClient(mode="paper", clob_client=fake_client)
+
+    assert client.market_version(_V2_CONDITION) == "v2"
+    assert client.get_market_fee(_V2_CONDITION, _V2_YES) == FeeSchedule(rate=0.01, exponent=1.0)
+    assert client.market_version(_V2_CONDITION) == "v2"
+    assert calls == [_V2_CONDITION]
+
+
+_GEOBLOCK = (
+    "Trading restricted in your region, please refer to available regions"
+    " - https://docs.polymarket.com/developers/CLOB/geoblock"
+)
+
+
+@pytest.mark.parametrize(
+    ("status_code", "message"),
+    [
+        (400, {"error": _BAD_SIGNATURE}),
+        (403, {"error": _GEOBLOCK}),
+        (400, {"error": "maker address not allowed, please use the deposit wallet flow"}),
+    ],
+    ids=["bad-signature", "geoblock", "maker-not-allowed"],
+)
+def test_order_the_clob_refuses_is_rejected_not_ambiguous(status_code, message):
+    book = OrderBook(token_id="yes", bids=[BookLevel(0.40, 100)], asks=[BookLevel(0.45, 100)])
+    fake_client = _live_clob()
+    fake_client.create_and_post_market_order.side_effect = _PolyApiError(status_code, message)
+
+    result = ExecutionClient(mode="live", allow_live=True, clob_client=fake_client).buy_yes(
+        "yes", 10.0, book, max_price=0.50, condition_id=_V1_CONDITION
+    )
+
+    assert result.rejected is True and result.status == "rejected"
+    # It reached the broker and failed: the breaker still counts it.
+    assert result.sent is True and result.broker_failure is True
+    assert result.filled_usd == result.filled_shares == 0.0
+
+
+@pytest.mark.parametrize(
+    "exc",
+    [
+        _PolyApiError(None, "Request exception!"),
+        _PolyApiError(500, "internal"),
+        _PolyApiError(408, "timeout"),
+        _PolyApiError(409, "conflict"),
+        TimeoutError("read timed out"),
+    ],
+    ids=["network", "5xx", "408", "409", "timeout"],
+)
+def test_order_whose_outcome_is_unknown_stays_ambiguous(exc):
+    book = OrderBook(token_id="yes", bids=[BookLevel(0.40, 100)], asks=[BookLevel(0.45, 100)])
+    fake_client = _live_clob()
+    fake_client.create_and_post_market_order.side_effect = exc
+
+    result = ExecutionClient(mode="live", allow_live=True, clob_client=fake_client).buy_yes(
+        "yes", 10.0, book, max_price=0.50, condition_id=_V1_CONDITION
+    )
+
+    assert result.status == "pending_reconciliation" and result.rejected is False
+    assert result.broker_failure is True
+
+
+def test_sdk_api_exception_exposes_the_status_code_the_classifier_reads():
+    import httpx
+    from py_clob_client_v2.exceptions import PolyApiException
+
+    assert PolyApiException(httpx.Response(400, json={"error": _BAD_SIGNATURE})).status_code == 400
+    assert PolyApiException(error_msg="Request exception!").status_code is None

@@ -21,7 +21,19 @@ _AMOUNT_SCALE = Decimal("1000000")
 _FILL_OVERSHOOT = 1.02
 _FILL_OVERSHOOT_SLACK = 0.01
 _BPS = Decimal("10000")
-_FEE_CACHE_TTL_SECS = 60 * 60
+_MARKET_INFO_TTL_SECS = 60 * 60
+# Which order field carries the outcome token, by the market's CLOB version
+# (``"v"`` in its market info). A v2 market's outcomes settle on Exchange V3,
+# and the SDK signs for V3 only when the order names a position_id; signed
+# for the v1/v2 exchanges instead, the order is rejected as "invalid POLY_1271
+# signature" (market 7561663, 2026-12-03). Any other version is not signed.
+_ORDER_ASSET_FIELD = {"v1": "token_id", "v2": "position_id"}
+# HTTP statuses on which the CLOB refused an order without matching it. A
+# rejection is final: nothing can fill later, so its intent is closed rather
+# than left outstanding. 408/409 and 5xx stay ambiguous, as does an error
+# with no status (the SDK raises one for a dropped connection or timeout).
+_REJECTED_HTTP_STATUSES = frozenset({400, 401, 403, 404, 422, 429})
+REJECTED = "rejected"
 
 
 @dataclass(frozen=True)
@@ -182,6 +194,11 @@ class ExecutionResult:
     def broker_failure(self) -> bool:
         return self.sent and not self.success
 
+    @property
+    def rejected(self) -> bool:
+        """The broker refused the order outright: nothing filled, and nothing can fill later."""
+        return self.status == REJECTED
+
     def to_history(self) -> dict[str, Any]:
         return {
             "side": self.side.value,
@@ -284,6 +301,7 @@ class ExecutionClient:
         self._client = clob_client if clob_client is not None else self._build_clob_client()
         self._last_book_warning_at: dict[str, float] = {}
         self._fee_cache: dict[str, tuple[FeeSchedule, float]] = {}
+        self._market_info_cache: dict[str, tuple[Any, float]] = {}
 
     @classmethod
     def from_env(cls, *, mode: str, allow_live: bool = False) -> "ExecutionClient":
@@ -330,30 +348,52 @@ class ExecutionClient:
             return None
         cache_key = condition_id or token_id
         cached = self._fee_cache.get(cache_key)
-        if cached is not None and time.time() - cached[1] < _FEE_CACHE_TTL_SECS:
+        if cached is not None and time.time() - cached[1] < _MARKET_INFO_TTL_SECS:
             return cached[0]
-        lookups = (
-            ("get_clob_market_info", condition_id),
-            ("getClobMarketInfo", condition_id),
-            ("get_fee_rate_bps", token_id or condition_id),
-            ("get_fee_rate", token_id or condition_id),
-        )
-        for method_name, identifier in lookups:
-            if not identifier:
+        schedule = _fee_schedule(self.market_info(condition_id))
+        identifier = token_id or condition_id
+        for method_name in ("get_fee_rate_bps", "get_fee_rate"):
+            method = getattr(self._client, method_name, None)
+            if schedule is not None or not identifier or not callable(method):
                 continue
+            try:
+                schedule = _fee_schedule(method(identifier))
+            except Exception as exc:
+                logger.warning("CLOB fee lookup failed for %s via %s: %s", cache_key[:16], method_name, exc)
+        if schedule is not None:
+            self._fee_cache[cache_key] = (schedule, time.time())
+        return schedule
+
+    def market_info(self, condition_id: str) -> Any | None:
+        """The CLOB's market info (fee ``fd``, version ``v``), cached; None if unavailable."""
+        if self._client is None or not condition_id:
+            return None
+        cached = self._market_info_cache.get(condition_id)
+        if cached is not None and time.time() - cached[1] < _MARKET_INFO_TTL_SECS:
+            return cached[0]
+        for method_name in ("get_clob_market_info", "getClobMarketInfo"):
             method = getattr(self._client, method_name, None)
             if not callable(method):
                 continue
             try:
-                raw = method(identifier)
-                schedule = _fee_schedule(raw)
+                raw = method(condition_id)
             except Exception as exc:
-                logger.warning("CLOB fee lookup failed for %s via %s: %s", cache_key[:16], method_name, exc)
+                logger.warning("CLOB market info lookup failed for %s via %s: %s", condition_id[:16], method_name, exc)
                 continue
-            if schedule is not None:
-                self._fee_cache[cache_key] = (schedule, time.time())
-                return schedule
+            if raw:
+                self._market_info_cache[condition_id] = (raw, time.time())
+                return raw
         return None
+
+    def market_version(self, condition_id: str) -> str | None:
+        """The market's CLOB version (``"v1"`` or ``"v2"`` so far); None when unknown.
+
+        v2 markets, first listed 2026-12-03, trade on Exchange V3. Order
+        signing routes on this; anything else that differs between the two
+        (approvals, redemption) can gate on it too.
+        """
+        version = _dict_get(self.market_info(condition_id), "v")
+        return str(version) if version else None
 
     def collateral_balance(self) -> float | None:
         """Spendable pUSD on the CLOB in live mode; None when not live or unknown.
@@ -398,7 +438,7 @@ class ExecutionClient:
 
     def buy_yes(
         self, token_id: str, amount_usd: float, book: OrderBook, *,
-        max_price: float | None = None, fee: FeeSchedule | None = None,
+        max_price: float | None = None, fee: FeeSchedule | None = None, condition_id: str = "",
     ) -> ExecutionResult:
         estimate = estimate_buy_fill(book, amount_usd)
         if self.mode != "live":
@@ -407,12 +447,12 @@ class ExecutionClient:
             return _paper_result(token_id, estimate, "shadow" if self.mode == "shadow" else "paper", book, fee)
         return self._post_market_order(
             token_id, OrderSide.BUY, amount_usd=amount_usd, shares=0.0,
-            estimate=estimate, book=book, limit_price=max_price,
+            estimate=estimate, book=book, limit_price=max_price, condition_id=condition_id,
         )
 
     def sell_yes(
         self, token_id: str, shares: float, book: OrderBook, *,
-        min_price: float | None = None, fee: FeeSchedule | None = None,
+        min_price: float | None = None, fee: FeeSchedule | None = None, condition_id: str = "",
     ) -> ExecutionResult:
         estimate = estimate_sell_fill(book, shares)
         if self.mode != "live":
@@ -422,6 +462,7 @@ class ExecutionClient:
         return self._post_market_order(
             token_id, OrderSide.SELL, amount_usd=0.0, shares=shares,
             estimate=estimate, book=book, limit_price=min_price or estimate.avg_price,
+            condition_id=condition_id,
         )
 
     def _build_clob_client(self) -> Any | None:
@@ -478,6 +519,7 @@ class ExecutionClient:
         estimate: FillEstimate,
         book: OrderBook,
         limit_price: float | None,
+        condition_id: str,
     ) -> ExecutionResult:
         if not self.allow_live:
             return _failed_result(token_id, estimate, book, "live execution requires --i-accept-live-risk")
@@ -489,6 +531,10 @@ class ExecutionClient:
             return _failed_result(token_id, estimate, book, "no executable depth")
         if limit_price is None or not 0.0 < limit_price < 1.0:
             return _failed_result(token_id, estimate, book, "live order requires a valid worst-price limit")
+        version = self.market_version(condition_id)
+        asset_field = _ORDER_ASSET_FIELD.get(version or "")
+        if asset_field is None:
+            return _failed_result(token_id, estimate, book, f"unknown CLOB market version {version!r}")
 
         try:
             from py_clob_client_v2 import MarketOrderArgs, OrderType, Side
@@ -500,7 +546,7 @@ class ExecutionClient:
         try:
             raw = self._client.create_and_post_market_order(
                 order_args=MarketOrderArgs(
-                    token_id=token_id,
+                    **{asset_field: token_id},
                     amount=amount,
                     side=clob_side,
                     price=limit_price,
@@ -509,6 +555,8 @@ class ExecutionClient:
                 order_type=OrderType.FAK,
             )
         except Exception as exc:
+            if getattr(exc, "status_code", None) in _REJECTED_HTTP_STATUSES:
+                return _failed_result(token_id, estimate, book, str(exc), status=REJECTED, sent=True)
             # The request may have reached the exchange before failing.
             return _failed_result(token_id, estimate, book, str(exc), status="pending_reconciliation", sent=True)
 

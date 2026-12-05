@@ -1,8 +1,11 @@
-"""Polygon CTF / owner Deposit Wallet path, using the official WALLET API.
+"""Polygon CTF / Protocol V2 owner Deposit Wallet path, using the official WALLET API.
 
 No SecureClient.create: it can deploy/approve implicitly. No arbitrary calls or
-permissions changes. eth-account/eth-abi are already CLOB dependencies. Protocol
-V2 and legacy wallet types fail closed until their proofs are implemented.
+permissions changes. eth-account/eth-abi are already CLOB dependencies. CTF (v1)
+markets redeem through ConditionalTokens; Protocol V2 binary markets hold
+positions in PositionManager and redeem through Router. V2 neg-risk and
+combinatorial positions, unknown market versions and legacy wallet types fail
+closed until their proofs are implemented.
 """
 
 from __future__ import annotations
@@ -31,6 +34,12 @@ ADAPTER = "0xAdA100Db00Ca00073811820692005400218FcE1f"
 NEG_ADAPTER = "0xadA2005600Dec949baf300f4C6120000bDB6eAab"
 NEG_RISK = "0xd91E80cF2E7be2e162c6513ceD06f1dD0dA35296"
 FACTORY = "0x00000000000Fb5C9ADea0298D729A0CB3823Cc07"
+# Protocol V2 (docs.polymarket.com/resources/contracts).
+POSITION_MANAGER = "0x006F54F7f9A22e0000CC2AB60031000000ae9fEF"
+ROUTER = "0x12121212006e4CD160D18e3f00711DA5c3372600"
+BINARY_MODULE = "0x1000008dD9001B968442c1000017eaE6E0dA00Ba"
+BINARY_MODULE_ID = 1
+V2_RESULT_DENOMINATOR = 1_000_000
 ZERO = "0x" + "00" * 20
 ZERO32 = bytes(32)
 RELAYER = "https://relayer-v2.polymarket.com"
@@ -44,6 +53,8 @@ TRANSFER = topic("Transfer(address,address,uint256)")
 SINGLE = topic("TransferSingle(address,address,address,uint256,uint256)")
 BATCH = topic("TransferBatch(address,address,address,uint256[],uint256[])")
 PAYOUT = topic("PayoutRedemption(address,address,bytes32,bytes32,uint256[],uint256)")
+# BaseModule.PositionRedeemed(initiator, positionId, recipient, amount, payout).
+V2_REDEEMED = topic("PositionRedeemed(address,uint256,address,uint256,uint256)")
 
 
 def base(value):
@@ -58,13 +69,13 @@ def calldata(signature, types, args):
     return "0x" + (keccak(text=signature)[:4] + encode(types, args)).hex()
 
 
-def token_flow(logs, token_id, wallet):
-    """Net incoming ERC1155 units, including auto-redeemer batch transfers."""
+def token_flow(logs, token_id, wallet, ledger=CTF):
+    """Net incoming ERC1155 units on ``ledger``, including auto-redeemer batch transfers."""
     net = 0
     for log in logs:
         t = log["topics"]
         if (
-            log["address"].lower() != CTF.lower()
+            log["address"].lower() != ledger.lower()
             or not t
             or t[0] not in (SINGLE, BATCH)
         ):
@@ -95,6 +106,36 @@ def cash_flow(logs, wallet):
                 (t[2][-40:] == wallet[2:].lower()) - (t[1][-40:] == wallet[2:].lower())
             )
     return net
+
+
+def payout_matched(logs, pos, ledger=CTF):
+    """True if a receipt carries the payout event for this claim.
+
+    CTF: ConditionalTokens PayoutRedemption for the claim's condition. V2:
+    BinaryModule PositionRedeemed for the claim's exact position id (which
+    encodes its condition and outcome), whoever initiated it.
+    """
+    ledger = ledger.lower()
+    for log in logs:
+        t = log["topics"]
+        if not t:
+            continue
+        address = log["address"].lower()
+        if ledger == CTF.lower() and address == CTF.lower() and t[0] == PAYOUT:
+            condition, _, _ = decode(
+                ["bytes32", "uint256[]", "uint256"], bytes.fromhex(log["data"][2:])
+            )
+            if condition.hex() == pos.condition_id[2:].lower():
+                return True
+        if (
+            ledger == POSITION_MANAGER.lower()
+            and address == BINARY_MODULE.lower()
+            and t[0] == V2_REDEEMED
+            and len(t) == 4
+            and int(t[2], 16) == int(pos.token_id)
+        ):
+            return True
+    return False
 
 
 class DepositWalletChain:
@@ -156,8 +197,11 @@ class DepositWalletChain:
         )
         r.raise_for_status()
         m = r.json()
-        if m.get("version") not in (None, "v1"):
-            raise ValueError("Protocol V2 requires a different position proof")
+        version = m.get("version") or "v1"
+        if version == "v2":
+            return self.inspect_v2(pos, m)
+        if version != "v1":
+            raise ValueError(f"unsupported market protocol version {version!r}")
         ids = m["clobTokenIds"]
         ids = json.loads(ids) if isinstance(ids, str) else ids
         prices = m["outcomePrices"]
@@ -220,6 +264,8 @@ class DepositWalletChain:
         if balance not in (0, shares):
             raise ValueError("partial/excess wallet balance; reconcile inventory first")
         return {
+            "protocol": "v1",
+            "ledger": CTF,
             "wallet": self.wallet,
             "chain_id": 137,
             "target": NEG_ADAPTER if m.get("negRisk") else ADAPTER,
@@ -234,6 +280,96 @@ class DepositWalletChain:
             "resolution_block_hash": resolution_block["hash"],
             "numerator": numerator,
             "denominator": denominator,
+        }
+
+    def inspect_v2(self, pos, m):
+        """Plan a Protocol V2 binary claim: PositionManager balance, BinaryModule result.
+
+        A V2 position id is [moduleId | baseHash | arity | reserved | chain |
+        conditionIndex | outcomeIndex]; Gamma's padded bytes32 condition id is
+        the position id with its outcome byte cleared.
+        """
+        if m.get("negRisk"):
+            raise ValueError("Protocol V2 neg-risk positions are not supported")
+        ids = m.get("positionIds")
+        ids = json.loads(ids) if isinstance(ids, str) else ids
+        prices = m["outcomePrices"]
+        prices = json.loads(prices) if isinstance(prices, str) else prices
+        index = 0 if pos.outcome == "YES" else 1
+        if (
+            not ids
+            or m["conditionId"].lower() != pos.condition_id.lower()
+            or str(ids[index]) != pos.token_id
+        ):
+            raise ValueError("market/token identity mismatch")
+        condition = bytes.fromhex(pos.condition_id[2:])
+        position = int(pos.token_id)
+        if (
+            len(condition) != 32
+            or condition[31] != 0
+            or position >> 248 != BINARY_MODULE_ID
+            or position & 0xFF != index
+            or position & ~0xFF != int.from_bytes(condition, "big")
+        ):
+            raise ValueError("V2 position/condition identity mismatch")
+        final_block = hex(int(self.rpc("eth_blockNumber", []), 16) - self.confirmations)
+        resolution_block = self.rpc("eth_getBlockByNumber", [final_block, False])
+        module = self.call(
+            POSITION_MANAGER,
+            "moduleById(uint256)",
+            ["uint256"],
+            [BINARY_MODULE_ID],
+            ["address"],
+            block=final_block,
+        )
+        if module.lower() != BINARY_MODULE.lower():
+            raise ValueError("V2 binary module identity mismatch")
+        # Empty until resolved; getPayout would revert instead, which an RPC
+        # failure cannot be told apart from.
+        result = self.call(
+            BINARY_MODULE,
+            "getResult(bytes31)",
+            ["bytes31"],
+            [condition[:31]],
+            ["uint256[]"],
+            block=final_block,
+        )
+        if not m.get("closed") or m.get("resolutionStatus") != "resolved" or not result:
+            return None
+        if len(result) != 2 or sum(result) != V2_RESULT_DENOMINATOR:
+            raise ValueError("V2 result is malformed")
+        numerator = result[index]
+        price = Decimal(numerator) / V2_RESULT_DENOMINATOR
+        if abs(price - Decimal(str(prices[index]))) > Decimal(
+            "0.000001"
+        ) or price != Decimal(str(pos.resolution_price)):
+            raise ValueError("resolution mismatch")
+        balance = self.call(
+            POSITION_MANAGER,
+            "balanceOf(address,uint256)",
+            ["address", "uint256"],
+            [self.wallet, position],
+        )
+        shares = base(pos.token_size)
+        if balance not in (0, shares):
+            raise ValueError("partial/excess wallet balance; reconcile inventory first")
+        return {
+            "protocol": "v2",
+            "ledger": POSITION_MANAGER,
+            "wallet": self.wallet,
+            "chain_id": 137,
+            "target": ROUTER,
+            "collateral": PUSD,
+            "balance_base": balance,
+            "shares_base": shares,
+            # BaseModule.getPayout: amount * result[outcome] / 1e6, rounded down.
+            "expected_base": shares * numerator // V2_RESULT_DENOMINATOR,
+            "condition_id": pos.condition_id,
+            "outcome_index": index,
+            "resolution_block": final_block,
+            "resolution_block_hash": resolution_block["hash"],
+            "numerator": numerator,
+            "denominator": V2_RESULT_DENOMINATOR,
         }
 
     def activity_hashes(self, pos):
@@ -264,7 +400,7 @@ class DepositWalletChain:
             seen.add(cursor)
         raise ValueError("activity pagination limit exceeded")
 
-    def entry_fee(self, pos):
+    def entry_fee(self, pos, ledger=CTF):
         orders = [
             e
             for e in load_history(self.state_dir)
@@ -289,7 +425,9 @@ class DepositWalletChain:
         receipts = [self.receipt(h) for h in hashes]
         if any(not r or int(r["status"], 16) != 1 for r in receipts):
             raise ValueError("entry receipt unavailable")
-        shares = sum(token_flow(r["logs"], pos.token_id, self.wallet) for r in receipts)
+        shares = sum(
+            token_flow(r["logs"], pos.token_id, self.wallet, ledger) for r in receipts
+        )
         debit = -sum(cash_flow(r["logs"], self.wallet) for r in receipts)
         # Historical partial exits need separate allocation; never infer a fee.
         if shares != base(pos.token_size) or debit < base(pos.size_usd):
@@ -297,8 +435,9 @@ class DepositWalletChain:
         return debit - base(pos.size_usd), hashes
 
     def confirm(self, pos, plan, row):
+        ledger = plan.get("ledger", CTF)
         if plan["expected_base"] == 0 and plan["balance_base"] > 0:
-            fee, hashes = self.entry_fee(pos)
+            fee, hashes = self.entry_fee(pos, ledger)
             return {
                 "payout_base": 0,
                 "entry_fee_base": fee,
@@ -323,25 +462,19 @@ class DepositWalletChain:
                 < datetime.fromisoformat(pos.opened_at).timestamp()
             ):
                 continue
-            # CTF event binds payout to this condition. Wallet transfer binds
-            # inventory to this owner, even when AutoRedeemer batches wallets.
-            matched = False
-            for log in r["logs"]:
-                if log["address"].lower() == CTF.lower() and log["topics"][0] == PAYOUT:
-                    condition, _, _ = decode(
-                        ["bytes32", "uint256[]", "uint256"],
-                        bytes.fromhex(log["data"][2:]),
-                    )
-                    matched |= condition.hex() == pos.condition_id[2:].lower()
+            # The payout event binds payout to this condition (CTF) or position
+            # (V2). Wallet transfer binds inventory to this owner, even when
+            # AutoRedeemer batches wallets.
+            matched = payout_matched(r["logs"], pos, ledger)
             payout = cash_flow(r["logs"], self.wallet)
             if (
                 matched
-                and token_flow(r["logs"], pos.token_id, self.wallet)
+                and token_flow(r["logs"], pos.token_id, self.wallet, ledger)
                 == -plan["shares_base"]
                 and payout == plan["expected_base"]
                 and plan["balance_base"] == 0
             ):
-                fee, entry_hashes = self.entry_fee(pos)
+                fee, entry_hashes = self.entry_fee(pos, ledger)
                 return {
                     "tx_hash": h,
                     "block_number": int(r["blockNumber"], 16),
@@ -361,8 +494,9 @@ class DepositWalletChain:
 
     def prepare(self, pos, plan):
         target = plan["target"]
+        v2 = plan.get("protocol") == "v2"
         if (
-            target not in (ADAPTER, NEG_ADAPTER)
+            target not in ((ROUTER,) if v2 else (ADAPTER, NEG_ADAPTER))
             or plan["wallet"].lower() != self.wallet.lower()
         ):
             raise ValueError("unsupported target/wallet")
@@ -371,21 +505,37 @@ class DepositWalletChain:
         if owner.lower() != account.address.lower():
             raise ValueError("signer is not wallet owner")
         if not self.call(
-            CTF,
+            POSITION_MANAGER if v2 else CTF,
             "isApprovedForAll(address,address)",
             ["address", "address"],
             [self.wallet, target],
             ["bool"],
         ):
             raise ValueError(
-                "missing CTF adapter approval; operator authorization required"
+                "missing PositionManager Router approval; operator authorization required"
+                if v2
+                else "missing CTF adapter approval; operator authorization required"
             )
         # Redeem only the tracked side; reject unsupported counterpart inventory.
-        data = calldata(
-            "redeemPositions(address,bytes32,bytes32,uint256[])",
-            ["address", "bytes32", "bytes32", "uint256[]"],
-            [PUSD, ZERO32, bytes.fromhex(pos.condition_id[2:]), [plan["index_set"]]],
-        )
+        if v2:
+            # Router pulls an explicit amount: exactly the tracked claim.
+            if plan["balance_base"] != plan["shares_base"]:
+                raise ValueError("partial/excess wallet balance; reconcile inventory first")
+            data = calldata(
+                "redeem(bytes31,uint256,uint256)",
+                ["bytes31", "uint256", "uint256"],
+                [
+                    bytes.fromhex(pos.condition_id[2:])[:31],
+                    plan["outcome_index"],
+                    plan["shares_base"],
+                ],
+            )
+        else:
+            data = calldata(
+                "redeemPositions(address,bytes32,bytes32,uint256[])",
+                ["address", "bytes32", "bytes32", "uint256[]"],
+                [PUSD, ZERO32, bytes.fromhex(pos.condition_id[2:]), [plan["index_set"]]],
+            )
         self.rpc(
             "eth_call", [{"from": self.wallet, "to": target, "data": data}, "latest"]
         )

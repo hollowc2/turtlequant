@@ -247,7 +247,7 @@ def test_real_autoredeemer_receipt_confirms_measured_payout(
     monkeypatch.setattr(
         backend, "activity_hashes", lambda p: [receipt["transactionHash"]]
     )
-    monkeypatch.setattr(backend, "entry_fee", lambda p: (12830, ["entry"]))
+    monkeypatch.setattr(backend, "entry_fee", lambda p, *a: (12830, ["entry"]))
     proof = backend.confirm(
         pos,
         {"expected_base": 7246752, "balance_base": 0, "shares_base": 7246752},
@@ -416,7 +416,7 @@ def test_inspection_rejects_new_protocol_and_wrong_token(tmp_path, monkeypatch):
     monkeypatch.setenv("POLYMARKET_SIGNATURE_TYPE", "3")
     backend = DepositWalletChain(tmp_path)
     monkeypatch.setattr(backend, "rpc", lambda *a: "0x89")
-    market = {"version": "v2"}
+    market = {"version": "v3"}
     monkeypatch.setattr(
         backend.session,
         "get",
@@ -427,7 +427,7 @@ def test_inspection_rejects_new_protocol_and_wrong_token(tmp_path, monkeypatch):
     pos = SimpleNamespace(
         market_id="7043499", outcome="NO", token_id=TOKEN, condition_id=CONDITION
     )
-    with pytest.raises(ValueError, match="Protocol V2"):
+    with pytest.raises(ValueError, match="protocol version"):
         backend.inspect(pos)
     market.update(
         version="v1",
@@ -597,3 +597,249 @@ def test_retry_does_not_reuse_failed_attempt_identifiers(tmp_path, monkeypatch):
     assert data["attempts"][0]["tx_hash"] == "0xtx"
     assert restart(tmp_path, chain).run(execute=True) == {"m": "ambiguous"}
     assert chain.sends == 2
+
+
+# Protocol V2. Real batched AutoRedeemer receipt (20 wallets, one position) and a
+# real resolved V2 Gamma market; addresses from docs.polymarket.com/resources/contracts.
+V2_WALLET = "0xccf12e166aa43d8d3c60681d0c833424c227abf6"
+V2_POSITION = "826848946649978608813997561749662145512273580856961215755985220036458446849"
+V2_CONDITION = "0x01d3fadbfc6ccce593a4cc6170bc0b979b000000000000000000000000000000"
+
+
+def _v2_backend(tmp_path, monkeypatch, wallet=WALLET):
+    monkeypatch.setenv("POLYMARKET_FUNDER", wallet)
+    monkeypatch.setenv("POLYMARKET_SIGNATURE_TYPE", "3")
+    return DepositWalletChain(tmp_path)
+
+
+def _gamma(backend, monkeypatch, market):
+    from types import SimpleNamespace
+
+    monkeypatch.setattr(
+        backend.session,
+        "get",
+        lambda *a, **kw: SimpleNamespace(raise_for_status=lambda: None, json=lambda: market),
+    )
+
+
+def test_real_v2_autoredeemer_batch_confirms_only_this_wallet(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+
+    from turtlequant.redemption_chain import CTF, POSITION_MANAGER, payout_matched
+
+    receipt = json.loads(
+        (Path(__file__).parent / "fixtures/redemption_receipt_v2.json").read_text()
+    )
+    receipt["confirmed_block_timestamp"] = 1796503534
+    backend = _v2_backend(tmp_path, monkeypatch, V2_WALLET)
+    monkeypatch.setattr(backend, "receipt", lambda h: receipt)
+    monkeypatch.setattr(backend, "activity_hashes", lambda p: [receipt["transactionHash"]])
+    fees = []
+    monkeypatch.setattr(
+        backend, "entry_fee", lambda p, ledger: fees.append(ledger) or (0, ["entry"])
+    )
+    pos = SimpleNamespace(
+        token_id=V2_POSITION,
+        condition_id=V2_CONDITION,
+        opened_at="2026-12-05T20:40:00+00:00",
+    )
+    plan = {
+        "ledger": POSITION_MANAGER,
+        "expected_base": 18485315,
+        "balance_base": 0,
+        "shares_base": 18485315,
+    }
+    proof = backend.confirm(pos, plan, {"attempts": []})
+    assert proof["payout_base"] == 18485315 and proof["proof_kind"] == "receipt"
+    assert fees == [POSITION_MANAGER]
+    assert token_flow(receipt["logs"], V2_POSITION, V2_WALLET, POSITION_MANAGER) == -18485315
+    # The CTF ledger never sees V2 inventory, so a V1 plan cannot match this receipt.
+    assert token_flow(receipt["logs"], V2_POSITION, V2_WALLET) == 0
+    assert backend.confirm(pos, {**plan, "ledger": CTF}, {"attempts": []}) is None
+    # Another wallet's payout in the same batch, or the other outcome, is not ours.
+    assert backend.confirm(pos, {**plan, "expected_base": 15000000}, {"attempts": []}) is None
+    other_outcome = SimpleNamespace(**{**vars(pos), "token_id": str(int(V2_POSITION) - 1)})
+    assert not payout_matched(receipt["logs"], other_outcome, POSITION_MANAGER)
+    assert backend.confirm(other_outcome, plan, {"attempts": []}) is None
+    # A claim opened after the receipt cannot be paid by it.
+    late = SimpleNamespace(**{**vars(pos), "opened_at": "2026-12-06T00:00:00+00:00"})
+    assert backend.confirm(late, plan, {"attempts": []}) is None
+
+
+def _v2_market():
+    return json.loads(
+        (Path(__file__).parent / "fixtures/gamma_market_resolved_v2.json").read_text()
+    )
+
+
+def _v2_chain(backend, monkeypatch, *, result=(0, 1_000_000), module=None, balance=None):
+    from turtlequant.redemption_chain import BINARY_MODULE
+
+    monkeypatch.setattr(
+        backend,
+        "rpc",
+        lambda m, p: (
+            "0x89"
+            if m == "eth_chainId"
+            else ("0x10000" if m == "eth_blockNumber" else {"hash": "0xblock"})
+        ),
+    )
+    calls = []
+
+    def call(target, sig, types=(), args=(), outputs=("uint256",), block="latest"):
+        calls.append((target, sig, tuple(args), block))
+        if sig == "moduleById(uint256)":
+            return module or BINARY_MODULE.lower()
+        if sig == "getResult(bytes31)":
+            return result
+        if sig == "balanceOf(address,uint256)":
+            return balance
+        raise AssertionError(sig)
+
+    monkeypatch.setattr(backend, "call", call)
+    return calls
+
+
+def _v2_pos(market, **kw):
+    from types import SimpleNamespace
+
+    fields = dict(
+        market_id=market["id"],
+        outcome="NO",  # the second outcome ("Under") won
+        token_id=market["positionIds"][1],
+        condition_id=market["conditionId"],
+        token_size=7.246752,
+        resolution_price=1,
+    )
+    return SimpleNamespace(**{**fields, **kw})
+
+
+def test_v2_inspection_plans_router_claim_from_module_result(tmp_path, monkeypatch):
+    from turtlequant.redemption_chain import BINARY_MODULE, POSITION_MANAGER, ROUTER
+
+    backend = _v2_backend(tmp_path, monkeypatch)
+    market = _v2_market()
+    _gamma(backend, monkeypatch, market)
+    calls = _v2_chain(backend, monkeypatch, balance=7246752)
+    plan = backend.inspect(_v2_pos(market))
+    assert plan["protocol"] == "v2" and plan["ledger"] == POSITION_MANAGER
+    assert plan["target"] == ROUTER and plan["outcome_index"] == 1
+    assert plan["expected_base"] == plan["shares_base"] == plan["balance_base"] == 7246752
+    # Resolution is read at the finalized block; the condition is the bytes31 prefix.
+    result_call = next(c for c in calls if c[1] == "getResult(bytes31)")
+    assert result_call[0] == BINARY_MODULE and result_call[3] == hex(0x10000 - 64)
+    assert result_call[2][0] == bytes.fromhex(market["conditionId"][2:])[:31]
+    balance_call = next(c for c in calls if c[1] == "balanceOf(address,uint256)")
+    assert balance_call[0] == POSITION_MANAGER
+    assert balance_call[2] == (WALLET, int(market["positionIds"][1]))
+
+    loser = backend.inspect(
+        _v2_pos(market, outcome="YES", token_id=market["positionIds"][0], resolution_price=0)
+    )
+    assert loser["expected_base"] == 0 and loser["outcome_index"] == 0
+
+
+def test_v2_inspection_waits_for_onchain_and_gamma_resolution(tmp_path, monkeypatch):
+    backend = _v2_backend(tmp_path, monkeypatch)
+    market = _v2_market()
+    _gamma(backend, monkeypatch, market)
+    _v2_chain(backend, monkeypatch, result=(), balance=7246752)
+    assert backend.inspect(_v2_pos(market)) is None
+    _v2_chain(backend, monkeypatch, balance=7246752)
+    market["resolutionStatus"] = "active"
+    assert backend.inspect(_v2_pos(market)) is None
+
+
+def test_v2_inspection_fails_closed_on_identity_and_inventory(tmp_path, monkeypatch):
+    backend = _v2_backend(tmp_path, monkeypatch)
+    market = _v2_market()
+    _gamma(backend, monkeypatch, market)
+    _v2_chain(backend, monkeypatch, balance=7246752)
+    # An id that is not Gamma's V2 position id is rejected.
+    with pytest.raises(ValueError, match="identity"):
+        backend.inspect(_v2_pos(market, token_id="1"))
+    # A position id from another module, or the other outcome's id, is rejected.
+    neg_risk_id = str((2 << 248) | (int(market["positionIds"][1]) & ((1 << 248) - 1)))
+    market["positionIds"][1] = neg_risk_id
+    with pytest.raises(ValueError, match="identity"):
+        backend.inspect(_v2_pos(market, token_id=neg_risk_id))
+    market = _v2_market()
+    market["positionIds"] = list(reversed(market["positionIds"]))
+    _gamma(backend, monkeypatch, market)
+    with pytest.raises(ValueError, match="identity"):
+        backend.inspect(_v2_pos(market, token_id=market["positionIds"][1]))
+    market = _v2_market()
+    _gamma(backend, monkeypatch, market)
+    _v2_chain(backend, monkeypatch, balance=7246752, module="0x" + "11" * 20)
+    with pytest.raises(ValueError, match="module"):
+        backend.inspect(_v2_pos(market))
+    _v2_chain(backend, monkeypatch, result=(1, 999_998), balance=7246752)
+    with pytest.raises(ValueError, match="malformed"):
+        backend.inspect(_v2_pos(market))
+    _v2_chain(backend, monkeypatch, result=(1_000_000, 0), balance=7246752)
+    with pytest.raises(ValueError, match="resolution mismatch"):
+        backend.inspect(_v2_pos(market))
+    _v2_chain(backend, monkeypatch, balance=1)
+    with pytest.raises(ValueError, match="partial/excess"):
+        backend.inspect(_v2_pos(market))
+    _gamma(backend, monkeypatch, {**market, "negRisk": True})
+    with pytest.raises(ValueError, match="neg-risk"):
+        backend.inspect(_v2_pos(market))
+
+
+def test_v2_router_plan_is_unsigned_exact_amount_call(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+
+    from eth_abi import decode
+    from eth_utils import keccak
+
+    from turtlequant.redemption_chain import ADAPTER, FACTORY, POSITION_MANAGER, ROUTER
+
+    backend = _v2_backend(tmp_path, monkeypatch)
+    monkeypatch.setenv("POLYMARKET_PRIVATE_KEY", "unused")
+    monkeypatch.setattr(
+        "turtlequant.redemption_chain.Account.from_key",
+        lambda k: SimpleNamespace(address=WALLET),
+    )
+    approvals = []
+
+    def call(target, sig, types=(), args=(), outputs=("uint256",), block="latest"):
+        if sig == "owner()":
+            return WALLET
+        if sig.startswith("isApproved"):
+            approvals.append((target, args[1]))
+            return True
+        return 5
+
+    monkeypatch.setattr(backend, "call", call)
+    simulations = []
+    monkeypatch.setattr(backend, "rpc", lambda m, p: simulations.append((m, p)) or "0x")
+    pos = SimpleNamespace(condition_id=V2_CONDITION, market_id="7608753")
+    plan = {
+        "protocol": "v2",
+        "target": ROUTER,
+        "wallet": WALLET,
+        "outcome_index": 1,
+        "balance_base": 7246752,
+        "shares_base": 7246752,
+    }
+    request = backend.prepare(pos, plan)
+    assert request["to"] == FACTORY and request["nonce"] == "5"
+    assert "signature" not in request
+    assert approvals == [(POSITION_MANAGER, ROUTER)]
+    redeem = request["depositWalletParams"]["calls"][0]
+    assert redeem["target"] == ROUTER and redeem["value"] == "0"
+    selector = keccak(text="redeem(bytes31,uint256,uint256)")[:4].hex()
+    assert redeem["data"][2:10] == selector
+    condition, index, amount = decode(
+        ["bytes31", "uint256", "uint256"], bytes.fromhex(redeem["data"][10:])
+    )
+    assert condition == bytes.fromhex(V2_CONDITION[2:])[:31]
+    assert (index, amount) == (1, 7246752)
+    assert simulations[0][0] == "eth_call"
+    with pytest.raises(ValueError, match="unsupported target"):
+        backend.prepare(pos, {**plan, "target": ADAPTER})
+    with pytest.raises(ValueError, match="unsupported target"):
+        backend.prepare(pos, {**plan, "protocol": "v1"})
+    with pytest.raises(ValueError, match="partial/excess"):
+        backend.prepare(pos, {**plan, "balance_base": 1})

@@ -203,7 +203,13 @@ class MarketScanner:
 
             # Tokens — Gamma may return list fields or JSON-encoded lists
             # depending on the endpoint.
-            tokens = _coerce_list(raw.get("clobTokenIds") or raw.get("clob_token_ids"))
+            tokens = _outcome_ids(raw)
+            if raw.get("version") == "v2" and tokens != _outcome_ids({**raw, "version": "v1"}):
+                # Orders, books and redemption must name one id; while Gamma's
+                # positionIds and clobTokenIds agree (all v2 markets so far)
+                # there is no question which. If they ever diverge, skip.
+                logger.warning("v2 market %s: positionIds differ from clobTokenIds; skipped", raw.get("id"))
+                return None
             outcomes = _coerce_list(raw.get("outcomes"))
             yes_token_id = ""
             no_token_id = ""
@@ -297,14 +303,15 @@ class MarketScanner:
         """Return the final payout of ``token_id`` (else of ``outcome``) once resolved.
 
         Gamma has no resolution-price field: a resolved market is ``closed``
-        with ``umaResolutionStatus == "resolved"``, and ``outcomePrices`` then
-        holds the payouts (e.g. ``["1", "0"]``, or ``["0.5", "0.5"]`` for a
-        50-50 resolution). Before that, ``outcomePrices`` are live quotes and
-        must never be treated as settlement.
+        with a "resolved" status, and ``outcomePrices`` then holds the payouts
+        (e.g. ``["1", "0"]``, or ``["0.5", "0.5"]`` for a 50-50 resolution).
+        Before that, ``outcomePrices`` are live quotes and must never be
+        treated as settlement. CTF (v1) markets report ``umaResolutionStatus``;
+        Protocol V2 markets leave it null and report ``resolutionStatus``.
         """
         try:
             raw = self._get_json(f"{GAMMA_API_BASE}/markets/{market_id}")
-            if not raw.get("closed") or str(raw.get("umaResolutionStatus", "")).lower() != "resolved":
+            if not raw.get("closed") or _resolution_status(raw) != "resolved":
                 return None
             prices = _coerce_list(raw.get("outcomePrices"))
             index = _outcome_index(raw, token_id, outcome)
@@ -366,9 +373,26 @@ def _parse_iso(s: str) -> datetime | None:
         return None
 
 
+def _resolution_status(raw: dict) -> str:
+    """Gamma's settlement status for the market's protocol; "" for an unknown version."""
+    version = raw.get("version") or "v1"
+    if version == "v1":
+        return str(raw.get("umaResolutionStatus") or "").lower()
+    if version == "v2":
+        return str(raw.get("resolutionStatus") or "").lower()
+    return ""
+
+
+def _outcome_ids(raw: dict) -> list[str]:
+    """Outcome ids in ``outcomes`` order: V2 position ids, else CTF token ids."""
+    if raw.get("version") == "v2":
+        return [str(t) for t in _coerce_list(raw.get("positionIds"))]
+    return [str(t) for t in _coerce_list(raw.get("clobTokenIds") or raw.get("clob_token_ids"))]
+
+
 def _outcome_index(raw: dict, token_id: str = "", outcome: str = "YES") -> int | None:
     """Index of the held outcome, matched by token id first, then outcome label."""
-    tokens = [str(t) for t in _coerce_list(raw.get("clobTokenIds") or raw.get("clob_token_ids"))]
+    tokens = _outcome_ids(raw)
     if token_id and token_id in tokens:
         return tokens.index(token_id)
     outcomes = [str(o).lower() for o in _coerce_list(raw.get("outcomes"))]

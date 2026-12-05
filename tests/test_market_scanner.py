@@ -247,6 +247,52 @@ def test_resolution_contract_on_a_real_resolved_market():
     assert MarketScanner(session=_ResolvedSession(payload)).fetch_resolution(payload["id"], yes_token) == 0.0
 
 
+def test_resolution_contract_on_a_real_resolved_v2_market():
+    # Real /markets/{id} for a Protocol V2 market resolved "Under", trimmed.
+    # V2 leaves umaResolutionStatus null and reports resolutionStatus instead.
+    payload = json.loads((FIXTURES / "gamma_market_resolved_v2.json").read_text())
+    assert payload["version"] == "v2" and payload["umaResolutionStatus"] is None
+    over, under = payload["positionIds"]
+    scanner = MarketScanner(session=_ResolvedSession(payload))
+
+    assert scanner.fetch_resolution(payload["id"], over) == 0.0
+    assert scanner.fetch_resolution(payload["id"], under) == 1.0
+
+
+def test_v2_resolution_ignores_uma_status_and_unknown_versions():
+    payload = json.loads((FIXTURES / "gamma_market_resolved_v2.json").read_text())
+    under = payload["positionIds"][1]
+    active = {**payload, "resolutionStatus": "active", "umaResolutionStatus": "resolved"}
+    unknown = {**payload, "version": "v3"}
+
+    assert MarketScanner(session=_ResolvedSession(active)).fetch_resolution("m", under) is None
+    assert MarketScanner(session=_ResolvedSession(unknown)).fetch_resolution("m", under) is None
+
+
+def test_v2_outcome_is_matched_by_position_id_not_clob_token_id():
+    payload = json.loads((FIXTURES / "gamma_market_resolved_v2.json").read_text())
+    over, under = payload["positionIds"]
+    # Gamma documents positionIds as the V2 trading id even when both are present.
+    diverged = {**payload, "clobTokenIds": json.dumps([under, over])}
+
+    assert MarketScanner(session=_ResolvedSession(diverged)).fetch_resolution("m", under) == 1.0
+
+
+def test_v2_market_trades_its_position_ids_and_is_skipped_if_ids_diverge():
+    events = _events_fixture()
+    market = events[-1]["markets"][0]  # real two-sided BTC $200k market
+    ids = json.loads(market["clobTokenIds"]) if isinstance(market["clobTokenIds"], str) else market["clobTokenIds"]
+    market.update(version="v2", positionIds=json.dumps(ids))
+    scanner = MarketScanner(session=_RecordingSession(events), min_liquidity=0.0, min_hours_to_resolution=0.0)
+
+    parsed = {m.market_id: m for m in scanner.get_active_markets()}
+    assert parsed[str(market["id"])].yes_token_id in ids
+
+    market["positionIds"] = json.dumps([ids[1], ids[0]])
+    scanner = MarketScanner(session=_RecordingSession(events), min_liquidity=0.0, min_hours_to_resolution=0.0)
+    assert str(market["id"]) not in {m.market_id for m in scanner.get_active_markets()}
+
+
 def test_one_sided_quotes_are_rejected_not_mirrored():
     events = _events_fixture()
     no_bid = events[-1]["markets"][0]  # real two-sided BTC $200k market

@@ -31,10 +31,13 @@ def _actual_taker_fee(executor: ExecutionClient, intent: OrderIntent, schedule: 
     for trade in trades:
         if not isinstance(trade, dict) or trade.get("taker_order_id") != intent.order_id:
             continue
-        if trade.get("status") != "TRADE_STATUS_CONFIRMED" or trade.get("trader_side") != "TAKER":
+        status = str(trade.get("status", "")).removeprefix("TRADE_STATUS_")
+        if status != "CONFIRMED" or trade.get("trader_side") != "TAKER":
             raise ReconciliationError(f"intent {intent.id} has nonterminal trade evidence")
         try:
-            shares = Decimal(str(trade["size"])) / Decimal("1000000")
+            # Plain decimal shares ("6.116505") with status "CONFIRMED", as
+            # get_trades returned the 2026-12-03 live fills; not base units.
+            shares = Decimal(str(trade["size"]))
             price = Decimal(str(trade["price"]))
             if schedule is not None:
                 fee += Decimal(str(schedule.fee(float(shares), float(price))))

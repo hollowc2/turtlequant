@@ -346,6 +346,12 @@ class Trader:
             self.intents.fail(intent_id, result.error or result.status)
             return
         self.intents.submitted(intent_id, result.order_id, result.raw)
+        if result.rejected:
+            # Refused outright: nothing filled, so it is no longer outstanding.
+            # The broker breaker still counts it.
+            self.intents.fail(intent_id, result.error or result.status)
+            logger.warning("[ORDER_REJECTED] intent %d %s", intent_id, result.error or result.status)
+            return
         if result.broker_failure:
             logger.warning(
                 "[ORDER_AMBIGUOUS] intent %d %s: entries halt until it is reconciled",
@@ -676,7 +682,8 @@ class Trader:
         )
         fee = self.executor.get_market_fee(pos.condition_id, pos.token_id)
         result = self.executor.sell_yes(  # token-agnostic: sells whichever token is held
-            pos.token_id, shares, book, fee=fee if fee is not None else DEFAULT_CRYPTO_FEE
+            pos.token_id, shares, book, fee=fee if fee is not None else DEFAULT_CRYPTO_FEE,
+            condition_id=pos.condition_id,
         )
         self.journal_result(intent_id, result)
         if result.sent or result.success:
@@ -1146,6 +1153,7 @@ class Trader:
             book,
             max_price=entry_limit_price(model_prob, self.config.entry_threshold),
             fee=fee,
+            condition_id=market.condition_id,
         )
         self.journal_result(intent_id, result)
         self.record(
