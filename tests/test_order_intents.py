@@ -32,7 +32,7 @@ class _Broker:
 
 def _trade(size, price, fee_rate_bps="700"):
     return {
-        "taker_order_id": "order-1", "status": "TRADE_STATUS_CONFIRMED",
+        "taker_order_id": "order-1", "status": "CONFIRMED",
         "trader_side": "TAKER", "size": size, "price": price,
         "fee_rate_bps": fee_rate_bps,
     }
@@ -47,7 +47,7 @@ def test_recovery_rebuilds_confirmed_buy_from_broker_order(tmp_path):
     ledger.submitted(intent, "order-1", {})
     broker = _Broker(
         {"status": "matched", "makingAmount": "9", "takingAmount": "20"},
-        [_trade("20000000", "0.45")],
+        [_trade("20", "0.45")],
     )
     positions = PositionManager(positions_file=tmp_path / "positions.json")
 
@@ -67,7 +67,7 @@ def test_recovery_applies_confirmed_sell_without_estimates(tmp_path):
     ledger.submitted(intent, "order-1", {})
     broker = _Broker(
         {"status": "matched", "makingAmount": "10", "takingAmount": "4"},
-        [_trade("10000000", "0.4")],
+        [_trade("10", "0.4")],
     )
 
     reconcile_outstanding(ledger, ExecutionClient(clob_client=broker), positions)
@@ -142,7 +142,7 @@ def test_recovery_fee_uses_market_fee_schedule_over_trade_base_fee(tmp_path):
 
     broker = _BrokerWithMarketInfo(
         {"status": "matched", "makingAmount": "9", "takingAmount": "20"},
-        [_trade("20000000", "0.45", fee_rate_bps="1000")],  # base fee, not the taker rate
+        [_trade("20", "0.45", fee_rate_bps="1000")],  # base fee, not the taker rate
     )
     positions = PositionManager(positions_file=tmp_path / "positions.json")
 
@@ -179,7 +179,7 @@ def test_recovery_rebuilds_a_no_position_on_the_no_token(tmp_path):
     ledger.submitted(intent, "order-1", {})
     broker = _Broker(
         {"status": "matched", "makingAmount": "9", "takingAmount": "20"},
-        [_trade("20000000", "0.45")],
+        [_trade("20", "0.45")],
     )
     positions = PositionManager(positions_file=tmp_path / "positions.json")
 
@@ -187,4 +187,54 @@ def test_recovery_rebuilds_a_no_position_on_the_no_token(tmp_path):
 
     pos = positions.get_position("market")
     assert (pos.outcome, pos.token_id, pos.yes_token_id) == ("NO", "no-token", "yes-token")
+    assert ledger.outstanding() == []
+
+
+# Live intent 6 (2026-12-03): the order response as journaled, and the trade
+# record get_trades returned for it. Trade sizes are plain decimals and the
+# status is "CONFIRMED"; the earlier fixtures assumed base units and
+# "TRADE_STATUS_CONFIRMED", which would have refused every real fill.
+_LIVE_TOKEN = "9894510651052373088408067031031513212801618531203062911959630395716258202132"
+_LIVE_ORDER = "0x9da3027965f4c7c2047fc49387297582f38bac3d2f605ee69d177725f384558c"
+_LIVE_BUY_RESPONSE = {
+    "errorMsg": "", "orderID": _LIVE_ORDER, "takingAmount": "6.116505", "makingAmount": "1.89",
+    "status": "matched", "success": True,
+    "transactionsHashes": ["0x83320f7d06d784b1d6e96e677f0906ee6e9ae00a0dac82712d0a6cc36bf0c8ee"],
+}
+_LIVE_BUY_TRADE = {
+    "id": "e476b107-7112-447d-aaf9-e8ec6a5e20f4", "taker_order_id": _LIVE_ORDER, "status": "CONFIRMED",
+    "trader_side": "TAKER", "side": "BUY", "size": "6.116505", "price": "0.309", "fee_rate_bps": "0",
+    "match_time": "1796292238", "outcome": "Yes",
+}
+
+
+def test_recovery_reads_live_trade_records_as_decimal_shares(tmp_path):
+    ledger = OrderIntentLedger(tmp_path / "intents.sqlite3")
+    intent = ledger.pending("701502", _LIVE_TOKEN, "BUY", 1.8917569041575732, {
+        "question": "Will Bitcoin dip to $45,000 by December 31, 2026?", "asset": "btc", "strike": 45000.0,
+        "upper_strike": None, "expiry_iso": "2027-01-01T05:00:00+00:00", "option_type": "barrier_down",
+        "model_prob": 0.36150425611580367,
+        "condition_id": "0x024b68f77bfc019341ee3db8f57c103334e4b9430bba4746d8c94aafd8b36fee", "outcome": "YES",
+        "yes_token_id": _LIVE_TOKEN,
+        "no_token_id": "20326394798700413571801660749437036272627203479853632032510011746755865615562",
+    })
+    ledger.submitted(intent, _LIVE_ORDER, _LIVE_BUY_RESPONSE)
+
+    class _LiveBroker:
+        def get_order(self, order_id):
+            return _LIVE_BUY_RESPONSE
+
+        def get_trades(self, _params):
+            return [_LIVE_BUY_TRADE]
+
+        def get_clob_market_info(self, _condition_id):
+            return {"fd": {"r": 0.01, "e": 1, "to": True}, "v": "v1"}  # live market info, 2026-12-05
+
+    positions = PositionManager(positions_file=tmp_path / "positions.json")
+
+    reconcile_outstanding(ledger, ExecutionClient(clob_client=_LiveBroker()), positions)
+
+    pos = positions.get_position("701502")
+    assert (pos.size_usd, pos.token_size) == (1.89, 6.116505)
+    assert pos.entry_fee_usd == 0.01306  # 6.116505 * 0.01 * 0.309 * 0.691, not 1e6 times smaller
     assert ledger.outstanding() == []

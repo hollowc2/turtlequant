@@ -865,8 +865,8 @@ def test_reconciled_range_buy_without_its_upper_strike_is_refused(tmp_path):
     executor = MagicMock()
     executor.get_order.return_value = {"status": "matched", "makingAmount": "6", "takingAmount": "100"}
     executor.get_trades.return_value = [{
-        "taker_order_id": "o-1", "status": "TRADE_STATUS_CONFIRMED", "trader_side": "TAKER",
-        "size": "100000000", "price": "0.06", "fee_rate_bps": "700",
+        "taker_order_id": "o-1", "status": "CONFIRMED", "trader_side": "TAKER",
+        "size": "100", "price": "0.06", "fee_rate_bps": "700",
     }]
     executor.get_market_fee.return_value = None
     meta = {
