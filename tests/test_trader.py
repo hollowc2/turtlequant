@@ -27,7 +27,7 @@ from turtlequant.trader import (
 
 SPOTS = {"BTCUSDT": 84_000.0, "ETHUSDT": 2_600.0}
 # Same fd shape the live CLOB returns for crypto price markets (2026-09-24).
-MARKET_INFO = {"t": [{"t": "yes-1"}], "mts": 0.01, "fd": {"r": 0.07, "e": 1, "to": True}}
+MARKET_INFO = {"t": [{"t": "yes-1"}], "mts": 0.01, "fd": {"r": 0.07, "e": 1, "to": True}, "v": "v1"}
 
 
 class FakeScanner:
@@ -421,6 +421,41 @@ def test_live_ambiguous_buy_halts_entries_until_reconciled(tmp_path):
     ledger.resolve(intent.id, "failed", "operator: no order at broker")
     trader.scan()
     assert clob.orders_posted == 2
+
+
+class RejectingLiveClob(FakeClob):
+    """Live broker that refuses every order, as the CLOB refused the first v2-market buy (2026-12-03)."""
+
+    def __init__(self):
+        super().__init__()
+        self.orders_posted = 0
+
+    def create_and_post_market_order(self, **_kwargs):
+        self.orders_posted += 1
+        exc = RuntimeError(
+            "PolyApiException[status_code=400, error_message={'error': 'invalid POLY_1271 signature: "
+            "signature does not match order hash'}]"
+        )
+        exc.status_code = 400
+        raise exc
+
+
+def test_live_rejected_buy_closes_its_intent_but_counts_as_a_broker_failure(tmp_path):
+    ledger = OrderIntentLedger(tmp_path / "intents.sqlite3")
+    clob = RejectingLiveClob()
+    trader = make_trader(
+        tmp_path, mode="live", intents=ledger, clob=clob,
+        executor=ExecutionClient(mode="live", allow_live=True, clob_client=clob),
+    )
+
+    trader.scan()
+
+    assert clob.orders_posted == 1
+    assert ledger.outstanding() == []
+    assert "unreconciled" not in trader.risk.entry_halt
+    assert trader.risk.consecutive_failures == 1
+    (failed,) = [e for e in events(tmp_path) if e["event"] == "failed_order"]
+    assert "invalid POLY_1271 signature" in failed["error"]
 
 
 def test_live_pre_send_rejection_closes_its_intent(tmp_path):
