@@ -187,9 +187,41 @@ or excess inventory, partial receipt outflow, mismatched payout, missing actual
 entry fees, unknown protocol versions, other wallet signature types, or unresolved
 receipts fail closed, retaining the position. CTF entry fees come from confirmed
 BUY cash/inventory logs; previously partially exited claims need an audited fee
-allocation first. Protocol V2 Router/PositionManager proofs are not implemented;
-those positions remain pending rather than using CTF calls. External API outage
-or unavailable historical receipts may require operator investigation.
+allocation first. External API outage or unavailable historical receipts may
+require operator investigation.
+
+### Protocol V2 markets
+
+Since 2026-12-01 Polymarket creates new crypto markets on Protocol V2 (Gamma
+`version: "v2"`). Gamma reports their settlement in `resolutionStatus`;
+`umaResolutionStatus` stays null. The outcome id is Gamma's `positionIds` entry.
+It encodes `[moduleId | … | outcomeIndex]`, and the padded `conditionId` equals
+the position id with its outcome byte cleared. Only BinaryModule (module 1)
+positions are supported. V2 neg-risk and combinatorial positions fail closed.
+
+| | CTF (v1) | Protocol V2 |
+| - | - | - |
+| Ledger (ERC-1155) | ConditionalTokens `0x4D97…6045` | PositionManager `0x006F…9fEF` |
+| Resolution (finalized block) | CTF `payoutDenominator`/`payoutNumerators` | BinaryModule `getResult(bytes31)`, denominator 1,000,000 |
+| Payout event in proof | CTF `PayoutRedemption` for the condition | BinaryModule `PositionRedeemed` for the exact position id |
+| Submission target | CTF/neg-risk adapter `redeemPositions` | Router `redeem(bytes31 condition, outcomeIndex, amount)` |
+| Approval for submission | CTF `setApprovalForAll(adapter)` | PositionManager `setApprovalForAll(Router)` |
+
+AutoRedeemer `0xa120…00af` redeems both systems for approved holders. The
+deposit wallet approved it on PositionManager, with ExchangeV3 and Router, on
+2026-11-22 (tx `0x25bd4541f56a57deb9810210e1d4da2ca35cd7237f781e677629f1148e2c11f5`).
+`uv run scripts/setup_deposit_wallet.py status` lists every v1 and v2 approval.
+`tests/fixtures/redemption_receipt_v2.json` is a real batched V2 AutoRedeemer
+receipt (20 holders, one position). Confirmation pays only the tracked wallet.
+
+V2 confirmation applies the same rules as v1. The receipt must be finalized
+and canonical with status 1. It must carry a BinaryModule `PositionRedeemed`
+for the position. The wallet's PositionManager outflow must equal the
+tracked shares and its pUSD inflow must equal `shares * result / 1e6`. The
+remaining balance must be zero. V2 entry fees come from PositionManager inflow
+and pUSD outflow in the BUY receipts. No V2 BUY receipt from this wallet has
+been checked yet, so the first V2 claim may block on "entry receipt
+inventory/cost mismatch" until an operator reviews it.
 
 ## Operator commands
 
