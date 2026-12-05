@@ -278,6 +278,21 @@ def test_v2_outcome_is_matched_by_position_id_not_clob_token_id():
     assert MarketScanner(session=_ResolvedSession(diverged)).fetch_resolution("m", under) == 1.0
 
 
+def test_v2_market_trades_its_position_ids_and_is_skipped_if_ids_diverge():
+    events = _events_fixture()
+    market = events[-1]["markets"][0]  # real two-sided BTC $200k market
+    ids = json.loads(market["clobTokenIds"]) if isinstance(market["clobTokenIds"], str) else market["clobTokenIds"]
+    market.update(version="v2", positionIds=json.dumps(ids))
+    scanner = MarketScanner(session=_RecordingSession(events), min_liquidity=0.0, min_hours_to_resolution=0.0)
+
+    parsed = {m.market_id: m for m in scanner.get_active_markets()}
+    assert parsed[str(market["id"])].yes_token_id in ids
+
+    market["positionIds"] = json.dumps([ids[1], ids[0]])
+    scanner = MarketScanner(session=_RecordingSession(events), min_liquidity=0.0, min_hours_to_resolution=0.0)
+    assert str(market["id"]) not in {m.market_id for m in scanner.get_active_markets()}
+
+
 def test_one_sided_quotes_are_rejected_not_mirrored():
     events = _events_fixture()
     no_bid = events[-1]["markets"][0]  # real two-sided BTC $200k market

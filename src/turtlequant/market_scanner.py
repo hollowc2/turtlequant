@@ -203,7 +203,13 @@ class MarketScanner:
 
             # Tokens — Gamma may return list fields or JSON-encoded lists
             # depending on the endpoint.
-            tokens = _coerce_list(raw.get("clobTokenIds") or raw.get("clob_token_ids"))
+            tokens = _outcome_ids(raw)
+            if raw.get("version") == "v2" and tokens != _outcome_ids({**raw, "version": "v1"}):
+                # Orders, books and redemption must name one id; while Gamma's
+                # positionIds and clobTokenIds agree (all v2 markets so far)
+                # there is no question which. If they ever diverge, skip.
+                logger.warning("v2 market %s: positionIds differ from clobTokenIds; skipped", raw.get("id"))
+                return None
             outcomes = _coerce_list(raw.get("outcomes"))
             yes_token_id = ""
             no_token_id = ""
