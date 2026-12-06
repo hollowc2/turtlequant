@@ -20,7 +20,7 @@ from collections.abc import Sequence
 from dataclasses import dataclass, replace
 from typing import Any
 
-from .history import effective_close_pnl, pnl_correction
+from .history import corrected_history, effective_close_pnl
 
 GITHUB_URL = "https://github.com/hollowc2/turtlequant"
 # Crypto markets trade every calendar day, so daily returns annualise over 365.
@@ -67,6 +67,7 @@ class ClosedTrade:
     exit_reason: str
     pnl: float
     outcome: str = "YES"  # token held; prices are that token's
+    partial: bool = False
 
     @property
     def return_pct(self) -> float | None:
@@ -95,10 +96,11 @@ class OpenPosition:
     edge_at_entry: float
     status: str
     outcome: str = "YES"
+    entry_fee_usd: float = 0.0
 
     @property
     def unrealized_pnl(self) -> float:
-        return (self.mark_price - self.entry_price) * self.tokens
+        return (self.mark_price - self.entry_price) * self.tokens - self.entry_fee_usd
 
 
 @dataclass(frozen=True)
@@ -193,7 +195,7 @@ def build_closed_trades(events: list[dict[str, Any]]) -> list[ClosedTrade]:
     opens: dict[str, list[dict[str, Any]]] = {}
     partial_pnl: dict[str, float] = {}
     trades: list[ClosedTrade] = []
-    for event in events:
+    for event in corrected_history(events):
         kind = event.get("event")
         market_id = str(event.get("market_id", ""))
         if kind == "open":
@@ -232,26 +234,46 @@ def build_closed_trades(events: list[dict[str, Any]]) -> list[ClosedTrade]:
                     outcome=str(opened.get("outcome") or event.get("outcome") or "YES"),
                 )
             )
-    # Corrections are audit events, not extra trades or external funding.
-    corrections: dict[str, dict[str, Any]] = {}
-    for event in events:
-        if event.get("event") != "pnl_adjustment":
-            continue
-        key = event["event_id"]
-        if key in corrections and corrections[key] != event:
-            raise ValueError("conflicting P&L correction")
-        corrections[key] = event
-    for event in corrections.values():
-        original, corrected = pnl_correction(event)
-        matches = [i for i, trade in enumerate(trades)
-                   if trade.market_id == str(event["market_id"])
-                   and math.isclose(trade.pnl, original, abs_tol=1e-9)]
-        if len(matches) != 1:
-            raise ValueError("P&L correction requires one matching closed trade")
-        index = matches[0]
-        trades[index] = replace(trades[index], pnl=corrected)
     trades.sort(key=lambda t: t.closed_at)
     return trades
+
+
+def build_realized_exits(events: list[dict[str, Any]]) -> list[ClosedTrade]:
+    """One row per realized sale/redemption, including sales leaving dust.
+
+    Cost is allocated to the shares actually sold. A later final exit is a new
+    slice, so earlier P&L is never counted a second time or moved to a later day.
+    """
+    remaining: dict[str, tuple[dict, float, float]] = {}
+    exits: list[ClosedTrade] = []
+    for event in corrected_history(events):
+        kind, market = event.get("event"), str(event.get("market_id", ""))
+        if kind == "open":
+            cost = _opt_float(event.get("size_usd")) or 0.0
+            price = _opt_float(event.get("yes_price")) or 0.0
+            shares = _opt_float(event.get("filled_shares")) or (cost / price if price else 0.0)
+            remaining[market] = (event, cost, shares)
+        elif kind in ("partial_close", "close"):
+            opened, cost, shares = remaining.get(market, ({}, 0.0, 0.0))
+            partial = kind == "partial_close"
+            sold = _opt_float(event.get("filled_shares"))
+            if sold is None:
+                left = _opt_float(event.get("remaining_shares"))
+                sold = max(0.0, shares - left) if left is not None else shares
+                if partial and left is None:
+                    raise ValueError("partial exit requires filled or remaining shares")
+            ratio = min(1.0, sold / shares) if shares > 0 else 1.0
+            # Pairing a single isolated slice keeps the established metadata and
+            # legacy-fee handling, but deliberately excludes other partial P&L.
+            slice_open = {**opened, "size_usd": cost * ratio}
+            trade = build_closed_trades([slice_open, {**event, "event": "close"}])
+            if trade:
+                exits.append(replace(trade[0], partial=partial))
+            if partial:
+                remaining[market] = (opened, max(0.0, cost * (1 - ratio)), max(0.0, shares - sold))
+            else:
+                remaining.pop(market, None)
+    return sorted(exits, key=lambda t: t.closed_at)
 
 
 def open_positions_from_state(state: dict[str, Any]) -> list[OpenPosition]:
@@ -289,6 +311,7 @@ def open_positions_from_state(state: dict[str, Any]) -> list[OpenPosition]:
                 edge_at_entry=_opt_float(raw.get("edge_at_entry")) or 0.0,
                 status=status,
                 outcome=str(raw.get("outcome") or "YES"),
+                entry_fee_usd=_opt_float(raw.get("entry_fee_usd")) or 0.0,
             )
         )
     positions.sort(key=lambda p: p.opened_at or dt.datetime.min.replace(tzinfo=dt.UTC))
@@ -517,7 +540,7 @@ def _tile(label: str, value: str, *, tone: str = "", sub: str = "") -> str:
     )
 
 
-def _cohort_tiles(trades: list[ClosedTrade], key: str) -> str:
+def _cohort_tiles(trades: list[ClosedTrade], key: str, unit: str = "trade") -> str:
     groups: dict[str, list[ClosedTrade]] = {}
     for trade in trades:
         groups.setdefault(getattr(trade, key), []).append(trade)
@@ -528,7 +551,7 @@ def _cohort_tiles(trades: list[ClosedTrade], key: str) -> str:
         tiles.append(
             _tile(
                 name.replace("_", " "),
-                f"{len(group)} trade{'' if len(group) == 1 else 's'}",
+                f"{len(group)} {unit}{'' if len(group) == 1 else 's'}",
                 sub=f"<span class='{_tone(pnl)}'>{_usd(pnl, signed=True)}</span> · {win_rate:.0f}% win",
             )
         )
@@ -560,7 +583,7 @@ def _trade_rows(trades: list[ClosedTrade], *, filterable: bool = True) -> str:
             f"<td>{_cents(trade.entry_price)}</td>"
             f"<td>{_cents(trade.exit_price)}</td>"
             f"<td>{_usd(trade.size_usd)}</td>"
-            f"<td class='l'>{_label(trade.exit_reason)}</td>"
+            f"<td class='l'>{_label(trade.exit_reason)}{' · partial' if trade.partial else ''}</td>"
             f"<td class='{_tone(trade.return_pct)}'>{_pct(trade.return_pct, signed=True)}</td>"
             f"<td class='{_tone(trade.pnl)}'>{_usd(trade.pnl, signed=True)}</td>"
             "</tr>"
@@ -659,7 +682,7 @@ _OPEN_HEAD = """<tr>
         </tr>"""
 
 _TRADE_HEAD = """<tr>
-            <th>#</th><th class="l">Opened (UTC)</th><th class="l">Closed (UTC)</th><th>Hold</th>
+            <th>#</th><th class="l">Opened (UTC)</th><th class="l">Exit (UTC)</th><th>Hold</th>
             <th class="l">Asset</th><th class="l">Market</th><th class="l">Type</th><th class="l">Side</th>
             <th>Strike</th><th>Expiry</th>
             <th>Model P</th><th>Edge</th><th>Entry</th><th>Exit</th><th>Size</th>
@@ -686,7 +709,7 @@ def _live_section(live: LivePortfolio) -> str:
         _tile("P&L Since Start", _usd(marked_pnl, signed=True), tone=_tone(marked_pnl),
               sub=_pct(marked_pnl / live.starting_nav * 100 if live.starting_nav > 0 else None, signed=True)),
         _tile("Realized", _usd(realized, signed=True), tone=_tone(realized),
-              sub=f"{len(live.trades)} closed · {wins}W · {len(live.trades) - wins}L" if live.trades else "no closed trades yet"),
+              sub=f"{len(live.trades)} realized exits · {wins}W · {len(live.trades) - wins}L" if live.trades else "no realized exits yet"),
         _tile("Open", str(len(live.open_positions)),
               sub=f"{_usd(live.exposure)} at cost · <span class='{_tone(unrealized)}'>{_usd(unrealized, signed=True)}</span>"),
         _tile("Wallet Cash", _usd(live.wallet_usd), sub=wallet_sub),
@@ -697,7 +720,7 @@ def _live_section(live: LivePortfolio) -> str:
   <details class="panel trade-log-panel live-log" open>
     <summary class="section-summary">
       <span>Live Trades</span>
-      <span class="summary-meta">{len(live.trades)} trades · newest first</span>
+      <span class="summary-meta">{len(live.trades)} realized exits · newest first</span>
     </summary>
     <div class="table-scroll">
       <table>
@@ -772,6 +795,7 @@ def render_page(
     through = f" · through {_date(trades[-1].closed_at)}" if trades else ""
     exposure = sum(p.size_usd for p in open_positions)
     unrealized = sum(p.unrealized_pnl for p in open_positions)
+    exit_label = "realized exits" if mode == "live" else "closed trades"
 
     headline = "".join([
         _tile("Total P&L", _usd(stats.total_pnl, signed=True), tone=_tone(stats.total_pnl)),
@@ -783,8 +807,8 @@ def render_page(
         _tile("Max Drawdown", _pct(stats.max_drawdown_pct), tone="neg" if stats.max_drawdown_pct else "", sub=_usd(stats.max_drawdown_usd)),
     ])
     metrics = "".join([
-        _tile("Closed Trades", str(stats.trade_count), sub=f"over {stats.days_tracked} days"),
-        _tile("Expectancy", _usd(stats.expectancy, signed=True), tone=_tone(stats.expectancy), sub="per trade"),
+        _tile("Realized Exits" if mode == "live" else "Closed Trades", str(stats.trade_count), sub=f"over {stats.days_tracked} days"),
+        _tile("Expectancy", _usd(stats.expectancy, signed=True), tone=_tone(stats.expectancy), sub="per exit" if mode == "live" else "per trade"),
         _tile("Avg Win", _usd(stats.avg_win, signed=True), tone="pos" if stats.avg_win else ""),
         _tile("Avg Loss", _usd(stats.avg_loss, signed=True), tone="neg" if stats.avg_loss else ""),
         _tile("Payoff Ratio", _ratio(stats.payoff_ratio), sub="avg win / avg loss"),
@@ -841,7 +865,7 @@ def render_page(
       <span class="badge">{html.escape(badge)}</span>{'<span class="badge badge-archived">Archived</span>' if archived else ""}
     </div>
     <div class="sub">
-      {run_note}{html.escape(mode_note)} · {stats.trade_count} closed trades{through}{" · Frozen snapshot" if archived else ""}
+      {run_note}{html.escape(mode_note)} · {stats.trade_count} {exit_label}{through}{" · Frozen snapshot" if archived else ""}
     </div>
     {_runs_nav(runs, active_run, root_href)}
   </header>
@@ -860,7 +884,7 @@ def render_page(
   <h2>Drawdown from Peak NAV</h2>
   <section class="panel chart-panel">
     <canvas id="drawdownChart" height="90" role="img" aria-label="{html.escape(drawdown_description(stats))}"></canvas>
-    <p class="chart-note"><b id="drawdownNoteFigures"></b> Measured on realized NAV (starting capital plus closed-trade P&amp;L); open positions are not marked into this curve.</p>
+    <p class="chart-note"><b id="drawdownNoteFigures"></b> Measured on realized NAV (starting capital plus realized exit P&amp;L, including partial sales); open positions are not marked into this curve.</p>
   </section>
 
   <h2>Return Distribution</h2>
@@ -874,17 +898,17 @@ def render_page(
       <label class="toggle"><input type="checkbox" id="fitCurveToggle" checked> Fit curve</label>
     </div>
     <canvas id="returnDistributionChart" height="95" role="img" aria-label="{html.escape(distribution_description(stats))}"></canvas>
-    <p class="chart-note">Return per trade as a percentage of the dollars put into the position, net of fees.</p>
+    <p class="chart-note">Return per {'realized exit' if mode == 'live' else 'trade'} as a percentage of its allocated entry cost, net of fees.</p>
   </section>
 
   <h2>Trade Metrics</h2>
   <section class="stats">{metrics}</section>
 
   <h2>By Exit Reason</h2>
-  <section class="stats cohorts">{_cohort_tiles(trades, "exit_reason")}</section>
+  <section class="stats cohorts">{_cohort_tiles(trades, "exit_reason", "exit" if mode == "live" else "trade")}</section>
 
   <h2>By Asset</h2>
-  <section class="stats cohorts">{_cohort_tiles(trades, "asset")}</section>
+  <section class="stats cohorts">{_cohort_tiles(trades, "asset", "exit" if mode == "live" else "trade")}</section>
 
   <h2>{"Open When Archived" if archived else "Open Positions"}</h2>
   <section class="stats cohorts">{open_tiles}</section>
@@ -900,7 +924,7 @@ def render_page(
   <details class="panel trade-log-panel" open>
     <summary class="section-summary">
       <span>Trade Log</span>
-      <span class="summary-meta">{stats.trade_count} trades · newest first</span>
+      <span class="summary-meta">{stats.trade_count} {exit_label} · newest first</span>
     </summary>
     <div class="table-tools">
       <div class="segmented" role="group" aria-label="Filter trades">
@@ -923,10 +947,11 @@ def render_page(
     <h2>Methodology</h2>
     <ul>
       <li>P&amp;L is realized and net of {"recorded fees, including historical fee corrections. Deposits are excluded from trading profit" if mode == "live" else "modeled taker fees"}. Entry and exit prices are the held token's prices (YES or NO, see Side) in cents.</li>
-      <li>Sharpe and Sortino are annualized (√365) from daily returns on realized NAV. Days with no closed trades count as 0%.</li>
+      <li>Sharpe and Sortino are annualized (√365) from daily returns on realized NAV. Days with no realized exits count as 0%.</li>
+      {"<li>Each sale or redemption is one realized exit, including partial sales that leave dust. Win rate and trade metrics count exit fills; entry cost is allocated to the shares sold. Earlier partial profits or losses are never deferred to final closure.</li>" if mode == "live" else ""}
       <li>Edge is model probability minus the executable ask at entry. Open-position marks use the last observed best bid, before exit fees; resolved markets use the resolution price.</li>
       <li>Profit factor is gross winning P&amp;L over gross losing P&amp;L. Payoff ratio is average win over average loss.</li>
-      <li>Live marked NAV is the bot's realized book plus open positions marked to the best bid. Wallet cash is the pUSD balance the live bot last read from Polymarket; it can differ from the book by deposits and by fills not yet settled.</li>
+      <li>Live marked NAV is the bot's realized book plus open positions marked to the best bid, less their remaining paid entry fees. Wallet cash is the pUSD balance the live bot last read from Polymarket.</li>
     </ul>
   </section>
 </main>

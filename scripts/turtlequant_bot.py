@@ -40,7 +40,7 @@ import os
 import signal
 import sys
 import time
-from datetime import datetime
+from datetime import UTC, datetime
 from logging.handlers import RotatingFileHandler
 from pathlib import Path
 
@@ -459,7 +459,23 @@ def main() -> None:
         persist=persist,
     )
     pos_mgr.save_if_missing()  # a no-op in dry-run, which never writes state
+    if persist:
+        from turtlequant.history import append_history_once
+        for event in pos_mgr.accounting_events.values():
+            append_history_once(state_dir, event)
     risk_controls = RiskControls.load(state_dir, pos_mgr.current_nav, persist=persist)
+    if persist and pos_mgr.accounting_events:
+        # Finish a receipt repair even if the operator crashed after committing
+        # positions but before projecting history or refreshing the daily gate.
+        from turtlequant.history import corrected_history, load_history
+        today = datetime.now(UTC).date().isoformat()
+        risk_controls.daily_loss_date = today
+        risk_controls.daily_realized_loss = sum(
+            -min(0.0, float(e.get("pnl", 0)))
+            for e in corrected_history(load_history(state_dir))
+            if e.get("event") in ("close", "partial_close") and e.get("ts", "").startswith(today)
+        )
+        risk_controls.save()
     executor = ExecutionClient.from_env(
         mode=execution_mode, allow_live=args.i_accept_live_risk
     )

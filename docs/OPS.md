@@ -297,16 +297,23 @@ Check two things:
 
 <https://billybitcoin.cloud/turtlequant/> shows:
 - **Live portfolio**: marked NAV, realized and unrealized P&L, wallet cash from `turtlequant-risk.json`, entry-halt status, open positions and live trades.
-- **Live track record**: equity curve, drawdown, return distribution and trade metrics from the real-money history only. Historical fee corrections are included in their original trades; external funding is excluded from profit. Archived runs and shadow performance are not published.
+- **Live track record**: equity curve, drawdown, return distribution and exit metrics from the real-money history only. Every sale or redemption is a realized exit, including partial sales leaving dust. Historical fee corrections are included on the original exit date; external funding is excluded from profit. Win rate counts realized exits. Archived runs and shadow performance are not published.
 
 <https://billybitcoin.cloud/turtlequant/strategy/> (`--strategy-dir`, default `<output dir>/strategy`) explains the strategy and has a pricing lab. Its rules come from the newest startup banner in the live bot's log (rotations included; the bot's defaults if none is found). The lab's markets come from the last `market_marks` record in the selected live state directory. All its behavior is in `strategy/strategy.js`, an external file, so editing it needs no CSP change.
 
 It runs hourly from `billy`'s crontab, out of `/opt/turtlequant-app`.
-The December 1 live-only release uses the frozen generator under
-`/opt/turtlequant-app/releases/public-live-20261201`, with its `src` on
+The December 6 accounting release uses the frozen generator under
+`/opt/turtlequant-app/releases/accounting-20261206`, with its `src` on
 `PYTHONPATH` and the host checkout's existing Python environment. Its deployment
 record and previous pages/crontab are retained there for rollback. Publishing
 the static pages requires no trading-bot or Nginx restart.
+
+The same release runs the live bot and live exporter. Marked equity subtracts
+remaining paid entry fees, and normal live fills record the market's published
+fee schedule instead of falling back to the old global crypto fee rate. See
+[the accounting repair record](ACCOUNTING-REPAIR-2026-12-06.md) for receipt-backed
+corrections, active Compose overrides, validation and rollback. The independent
+shadow bot retains its previous release.
 
 ```bash
 cd /opt/turtlequant-app

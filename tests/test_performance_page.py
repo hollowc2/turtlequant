@@ -7,6 +7,7 @@ import pytest
 from turtlequant.history import append_history
 from turtlequant.performance_page import (
     build_closed_trades,
+    build_realized_exits,
     compute_stats,
     daily_returns,
     open_positions_from_state,
@@ -83,6 +84,39 @@ def test_partial_close_pnl_rolls_into_its_round_trip():
 
     assert len(trades) == 1
     assert trades[0].pnl == 10.0
+
+
+def test_realized_exits_include_partial_losses_on_their_actual_day():
+    events = [
+        _open("m-1", "2026-05-01T00:00:00+00:00", price=0.5, size=50),
+        {**_close("m-1", "2026-05-02T00:00:00+00:00", -6),
+         "event": "partial_close", "filled_shares": 60, "remaining_shares": 40},
+    ]
+    exits = build_realized_exits(events)
+    assert len(exits) == 1 and exits[0].partial
+    assert exits[0].size_usd == 30 and exits[0].pnl == -6
+    assert compute_stats(exits, 1000, NOW).win_rate == 0
+    assert daily_returns(exits, 1000, NOW)[1] == pytest.approx(-0.006)
+    events.append({**_close("m-1", "2026-05-03T00:00:00+00:00", 2), "filled_shares": 40})
+    exits = build_realized_exits(events)
+    assert [e.size_usd for e in exits] == [30, 20]
+    assert sum(e.pnl for e in exits) == -4
+    assert build_closed_trades(events)[0].pnl == -4
+
+
+def test_partial_exit_correction_applies_once_to_both_reporting_views():
+    events = [
+        _open("m-1", "2026-05-01T00:00:00+00:00", price=0.5, size=50),
+        {**_close("m-1", "2026-05-02T00:00:00+00:00", -6),
+         "event": "partial_close", "filled_shares": 60, "remaining_shares": 40},
+        {**_close("m-1", "2026-05-03T00:00:00+00:00", 2), "filled_shares": 40},
+    ]
+    correction = {"event": "pnl_adjustment", "event_id": "fix", "market_id": "m-1",
+                  "target_ts": events[1]["ts"], "original_pnl_usd": -6,
+                  "corrected_pnl_usd": -3, "pnl_delta_usd": 3}
+    events += [correction, correction.copy()]
+    assert sum(e.pnl for e in build_realized_exits(events)) == -1
+    assert build_closed_trades(events)[0].pnl == -1
 
 
 def test_legacy_flat_close_is_fee_adjusted():

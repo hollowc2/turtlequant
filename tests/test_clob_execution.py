@@ -548,6 +548,21 @@ def test_v1_market_order_is_signed_by_token_id():
     assert (order_args.token_id, order_args.position_id) == ("yes", None)
 
 
+def test_live_fill_records_market_fee_instead_of_global_fallback():
+    book = OrderBook(token_id="yes", bids=[BookLevel(0.292, 100)], asks=[BookLevel(0.309, 100)])
+    broker = _live_clob(_V1_MARKET_INFO)
+    broker.create_and_post_market_order.return_value = {
+        "success": True, "status": "matched", "orderID": "fill",
+        "takingAmount": "6.116505", "makingAmount": "1.89",
+    }
+    result = ExecutionClient(mode="live", allow_live=True, clob_client=broker).buy_yes(
+        "yes", 1.89, book, max_price=0.31, condition_id=_V1_CONDITION,
+        fee=DEFAULT_CRYPTO_FEE,
+    )
+    assert result.success
+    assert result.fee_usd == 0.01305  # Dec 3 receipt: 1.90305 paid minus 1.89 gross.
+
+
 @pytest.mark.parametrize("side", ["buy", "sell"])
 def test_v2_market_order_is_signed_by_position_id_for_exchange_v3(side):
     from py_clob_client_v2.order_builder.helpers import _resolve_order_routing
@@ -560,6 +575,7 @@ def test_v2_market_order_is_signed_by_position_id_for_exchange_v3(side):
     if side == "buy":
         client.buy_yes(_V2_YES, 10.0, book, max_price=0.95, condition_id=_V2_CONDITION)
     else:
+        fake_client.create_and_post_market_order.return_value = {**_matched(), "makingAmount": "10", "takingAmount": "8.5"}
         client.sell_yes(_V2_YES, 10.0, book, condition_id=_V2_CONDITION)
 
     order_args = fake_client.create_and_post_market_order.call_args.kwargs["order_args"]

@@ -477,6 +477,7 @@ class HistoryStats:
         self.effective_close: list[dict] = []
         self._open_queues: dict[str, list[dict]] = {}
         self._partial_pnl: dict[str, float] = {}  # partial_close P&L awaiting its final close
+        self._partial_exits: dict[tuple[str, str], float] = {}
         self._pnl_adjustments: set[str] = set()  # applied pnl_adjustment event ids
         self.book_source_counts: dict[str, int] = {}
         self.vol_source_counts: dict[str, int] = {}
@@ -529,6 +530,7 @@ class HistoryStats:
                 self.edge_count += 1
         elif kind == "partial_close":
             market_id = str(event.get("market_id", ""))
+            self._partial_exits[(market_id, str(event.get("ts", "")))] = _safe_float(event.get("pnl"))
             self._partial_pnl[market_id] = self._partial_pnl.get(market_id, 0.0) + _safe_float(event.get("pnl"))
             self.realized_pnl += _safe_float(event.get("pnl"))
         elif kind == "close":
@@ -613,6 +615,23 @@ class HistoryStats:
             log.warning("skipping unreadable pnl_adjustment %s: %s", key, exc)
             return
         market_id = str(event.get("market_id", ""))
+        partial_key = (market_id, str(event.get("target_ts", "")))
+        if partial_key in self._partial_exits:
+            if not math.isclose(self._partial_exits[partial_key], original, abs_tol=1e-9):
+                log.warning("skipping pnl_adjustment %s: partial exit disagrees with history", key)
+                return
+            delta = corrected - original
+            self._partial_exits[partial_key] = corrected
+            closed = next((e for e in self.effective_close
+                           if str(e.get("market_id", "")) == market_id
+                           and str(e.get("ts", "")) >= partial_key[1]), None)
+            if closed is not None:
+                closed["_effective_pnl"] += delta
+            else:
+                self._partial_pnl[market_id] += delta
+            self.realized_pnl += delta
+            self._pnl_adjustments.add(key)
+            return
         matches = [
             close for close in self.effective_close
             if str(close.get("market_id", "")) == market_id
@@ -1216,12 +1235,13 @@ class TurtleQuantCollector:
                     if pos.get("status") == "pending_redemption" and pos.get("resolution_price") is not None
                     else _safe_float(pos.get("last_bid")) or _safe_float(pos.get("last_yes_price")) or entry
                 )
-                marked_pnl_total += (mark - entry) * tokens
+                entry_fee = _safe_float(pos.get("entry_fee_usd"))
+                marked_pnl_total += (mark - entry) * tokens - entry_fee
                 if pos.get("status") == "pending_redemption" and pos.get("resolution_price") is not None:
                     pending_redemption += mark * tokens
                 # Discount the bid mark by the taker fee a sale would pay (r * p(1-p)).
                 exit_fee = DEFAULT_CRYPTO_FEE.fee(tokens, mark) if 0.0 < mark <= 1.0 else 0.0
-                unrealized = (mark - entry) * tokens - exit_fee
+                unrealized = (mark - entry) * tokens - entry_fee - exit_fee
                 unrealized_total += unrealized
                 unrealized_by_asset[asset] = unrealized_by_asset.get(asset, 0.0) + unrealized
                 marks.append((mark, unrealized))

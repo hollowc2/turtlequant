@@ -186,11 +186,43 @@ def pnl_correction(event: dict[str, Any]) -> tuple[float, float]:
     The correction replaces its closed trade's P&L; it is not an extra trade.
     Raises ValueError when the recorded delta disagrees with the two values.
     """
-    original = event["original_pnl_base"] / 1_000_000
-    corrected = event["corrected_pnl_base"] / 1_000_000
-    if not math.isclose(corrected - original, event["pnl_delta_base"] / 1_000_000, abs_tol=1e-9):
+    if "original_pnl_usd" in event:
+        original, corrected = float(event["original_pnl_usd"]), float(event["corrected_pnl_usd"])
+        delta = float(event["pnl_delta_usd"])
+    else:
+        original = event["original_pnl_base"] / 1_000_000
+        corrected = event["corrected_pnl_base"] / 1_000_000
+        delta = event["pnl_delta_base"] / 1_000_000
+    if not all(math.isfinite(v) for v in (original, corrected, delta)):
+        raise ValueError("nonfinite P&L correction")
+    if not math.isclose(corrected - original, delta, abs_tol=1e-9):
         raise ValueError("P&L correction does not match its delta")
     return original, corrected
+
+
+def corrected_history(events: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Project audited corrections onto their exit events without rewriting history."""
+    result = [dict(e) for e in events if e.get("event") != "pnl_adjustment"]
+    seen: dict[str, dict] = {}
+    for event in events:
+        if event.get("event") != "pnl_adjustment":
+            continue
+        key = event["event_id"]
+        if key in seen:
+            if seen[key] != event:
+                raise ValueError("conflicting P&L correction")
+            continue
+        original, corrected = pnl_correction(event)
+        matches = [e for e in result
+                   if e.get("event") in ("close", "partial_close")
+                   and str(e.get("market_id")) == str(event["market_id"])
+                   and (not event.get("target_ts") or e.get("ts") == event["target_ts"])
+                   and math.isclose(float(e.get("pnl", 0)), original, rel_tol=0, abs_tol=1e-9)]
+        if len(matches) != 1:
+            raise ValueError("P&L correction requires one matching exit")
+        matches[0]["pnl"] = corrected
+        seen[key] = event
+    return result
 
 
 def effective_close_pnl(open_event: dict[str, Any] | None, close_event: dict[str, Any]) -> float:

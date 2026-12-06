@@ -32,6 +32,7 @@ from turtlequant.performance_page import (
     LivePortfolio,
     RunSummary,
     build_closed_trades,
+    build_realized_exits,
     open_positions_from_state,
     parse_ts,
     render_page,
@@ -70,7 +71,7 @@ def load_live(live_dir: Path) -> LivePortfolio | None:
     if not state:
         return None
     risk = _load_object(live_dir / RISK_FILE)
-    trades = build_closed_trades(load_history(live_dir))
+    trades = build_realized_exits(load_history(live_dir))
     try:
         wallet = float(risk["wallet_collateral_usd"])
     except (KeyError, TypeError, ValueError):
@@ -115,7 +116,7 @@ def generate(
 ) -> int:
     state = load_positions(state_dir)
     events = load_history(state_dir)
-    trades = build_closed_trades(events)
+    trades = build_realized_exits(events) if mode == "live" else build_closed_trades(events)
     live = load_live(state_dir) if mode == "live" else (load_live(live_dir) if live_dir is not None else None)
     if mode == "live" and live is None:
         raise ValueError("live performance requires an existing live positions file")

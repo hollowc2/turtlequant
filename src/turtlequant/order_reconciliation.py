@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from decimal import Decimal, InvalidOperation
+from decimal import ROUND_DOWN, Decimal, InvalidOperation
 from datetime import datetime
 
 from turtlequant.clob_execution import ExecutionClient, FeeSchedule, OrderSide, confirmed_fill
@@ -49,7 +49,7 @@ def _actual_taker_fee(executor: ExecutionClient, intent: OrderIntent, schedule: 
         matched = True
     if not matched:
         raise ReconciliationError(f"intent {intent.id} has no confirmed taker trade")
-    return float(fee.quantize(Decimal("0.00001")))
+    return float(fee.quantize(Decimal("0.00001"), rounding=ROUND_DOWN))
 
 
 def reconcile_intent(intent: OrderIntent, executor: ExecutionClient, positions: PositionManager) -> None:

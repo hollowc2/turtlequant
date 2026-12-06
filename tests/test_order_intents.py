@@ -236,5 +236,5 @@ def test_recovery_reads_live_trade_records_as_decimal_shares(tmp_path):
 
     pos = positions.get_position("701502")
     assert (pos.size_usd, pos.token_size) == (1.89, 6.116505)
-    assert pos.entry_fee_usd == 0.01306  # 6.116505 * 0.01 * 0.309 * 0.691, not 1e6 times smaller
+    assert pos.entry_fee_usd == 0.01305  # Truncated to 5 decimals, as the finalized pUSD receipt charged.
     assert ledger.outstanding() == []

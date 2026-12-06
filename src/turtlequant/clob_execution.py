@@ -7,7 +7,7 @@ import math
 import os
 import time
 from dataclasses import asdict, dataclass, field
-from decimal import Decimal, InvalidOperation
+from decimal import ROUND_DOWN, Decimal, InvalidOperation
 from datetime import UTC, datetime
 from enum import Enum
 from typing import Any
@@ -447,7 +447,7 @@ class ExecutionClient:
             return _paper_result(token_id, estimate, "shadow" if self.mode == "shadow" else "paper", book, fee)
         return self._post_market_order(
             token_id, OrderSide.BUY, amount_usd=amount_usd, shares=0.0,
-            estimate=estimate, book=book, limit_price=max_price, condition_id=condition_id,
+            estimate=estimate, book=book, limit_price=max_price, condition_id=condition_id, fee=fee,
         )
 
     def sell_yes(
@@ -462,7 +462,7 @@ class ExecutionClient:
         return self._post_market_order(
             token_id, OrderSide.SELL, amount_usd=0.0, shares=shares,
             estimate=estimate, book=book, limit_price=min_price or estimate.avg_price,
-            condition_id=condition_id,
+            condition_id=condition_id, fee=fee,
         )
 
     def _build_clob_client(self) -> Any | None:
@@ -520,6 +520,7 @@ class ExecutionClient:
         book: OrderBook,
         limit_price: float | None,
         condition_id: str,
+        fee: FeeSchedule | None = None,
     ) -> ExecutionResult:
         if not self.allow_live:
             return _failed_result(token_id, estimate, book, "live execution requires --i-accept-live-risk")
@@ -535,6 +536,12 @@ class ExecutionClient:
         asset_field = _ORDER_ASSET_FIELD.get(version or "")
         if asset_field is None:
             return _failed_result(token_id, estimate, book, f"unknown CLOB market version {version!r}")
+        # Normal successful orders must carry the same market fee information
+        # as recovered orders. Never let a new live fill fall back to the old
+        # global crypto rate when its market's schedule is known.
+        fee = self.get_market_fee(condition_id, token_id) or fee
+        if fee is None:
+            return _failed_result(token_id, estimate, book, "live market fee schedule is unavailable")
 
         try:
             from py_clob_client_v2 import MarketOrderArgs, OrderType, Side
@@ -574,6 +581,7 @@ class ExecutionClient:
             filled_usd=parsed.filled_usd,
             filled_shares=parsed.filled_shares,
             avg_price=parsed.avg_price,
+            fee_usd=float(Decimal(str(fee.fee(parsed.filled_shares, parsed.avg_price))).quantize(Decimal("0.00001"), rounding=ROUND_DOWN)),
             complete=parsed.complete,
             success=parsed.filled_shares > 0,
             status=str(_dict_get(raw, "status", "posted")),
@@ -679,6 +687,8 @@ def _parse_order_response(
         filled_shares = min(requested_shares, making)
         filled_usd = taking
     avg_price = filled_usd / filled_shares if filled_shares > 0 else 0.0
+    if not 0 < avg_price <= 1:
+        raise RuntimeError("matched order reports an invalid outcome-token price")
     return FillEstimate(
         side=side,
         requested_usd=requested_usd,

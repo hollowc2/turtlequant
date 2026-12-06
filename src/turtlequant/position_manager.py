@@ -121,6 +121,7 @@ class PositionManager:
     _positions: dict[str, Position] = field(default_factory=dict, repr=False)
     _recently_closed: dict[str, str] = field(default_factory=dict, repr=False)  # market_id -> ISO close time
     redemption_events: dict[str, dict] = field(default_factory=dict, repr=False)
+    accounting_events: dict[str, dict] = field(default_factory=dict, repr=False)
 
     def __post_init__(self) -> None:
         if self.current_nav <= 0:
@@ -153,6 +154,7 @@ class PositionManager:
         return self.current_nav + sum(
             ((p.resolution_price if p.status == "pending_redemption" else p.last_bid or p.last_yes_price or p.entry_price) - p.entry_price)
             * (p.token_size or p.size_usd / p.entry_price)
+            - (p.entry_fee_usd or 0.0)
             for p in self._positions.values()
         )
 
@@ -529,6 +531,8 @@ class PositionManager:
                 or pos.token_size <= 0
                 or not math.isfinite(pos.size_usd)
                 or pos.size_usd <= 0
+                or (pos.entry_fee_usd is not None
+                    and (not math.isfinite(pos.entry_fee_usd) or pos.entry_fee_usd < 0))
             ):
                 raise ValueError(f"invalid position {pos.market_id!r}")
             expiry = datetime.fromisoformat(pos.expiry_iso)
@@ -545,6 +549,7 @@ class PositionManager:
         self._positions = loaded
         self._recently_closed = dict(recently_closed)
         self.redemption_events = dict(data.get("redemption_events", {}))
+        self.accounting_events = dict(data.get("accounting_events", {}))
 
     def _save(self) -> None:
         if not self.persist:
@@ -564,6 +569,7 @@ class PositionManager:
                 "positions": [asdict(p) for p in self._positions.values()],
                 "recently_closed": self._recently_closed,
                 "redemption_events": self.redemption_events,
+                "accounting_events": self.accounting_events,
             }
             tmp_file = self.positions_file.with_name(
                 f".{self.positions_file.name}.{os.getpid()}.tmp"
