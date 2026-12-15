@@ -71,6 +71,35 @@ The exporter is built from the same lockfile as the bot. It mounts only `src/` a
 | Alert rules | `/opt/monitoring/prometheus-alerts/turtlequant.yml` (repo copy: `monitoring/prometheus-alerts.yml`) |
 | Notifications | Alertmanager in `/opt/monitoring` sends operational alerts to Discord. Shadow-soak alerts appear only in Prometheus and Grafana |
 
+### Discord messages and errors
+
+`turtlequant-discord-logs` forwards warnings, errors and critical messages to
+Discord `#msg`, labeling each batch `LIVE` or `SHADOW`. Routine scan, repricing
+and HTTP success messages stay in the bot logs. This independent
+Compose project reads the rotating logs without restarting either trading
+bot. Existing fill notifications retain their own webhook.
+
+The Helios release is `/opt/turtlequant-app/releases/discord-msg-20261206`.
+It contains `docker-compose.notifications.yml`, `scripts/discord_logs.py`,
+`notification-state/cursors.json` and the mode-600 credential file
+`notification-secrets/discord-msg-webhook`. Never commit the credential.
+The service runs as UID/GID 1001, matching the release owner on Helios, with
+read-only bot state and no wallet environment variables or Docker socket.
+
+First start skips historical logs. Persistent cursors skip routine logs and
+advance past alerts after Discord accepts them. They follow renamed rotated
+files. Discord outages cannot block trading. Delivery can repeat a batch if
+the process stops between acceptance and saving its cursor; downtime longer
+than the bot's log retention can lose old messages. Common credential patterns
+are redacted, mentions disabled, and unusually long lines truncated.
+
+```bash
+docker logs --tail 20 turtlequant-discord-logs
+docker compose -f /opt/turtlequant-app/releases/discord-msg-20261206/docker-compose.notifications.yml ps
+# Roll back forwarding only:
+docker compose -f /opt/turtlequant-app/releases/discord-msg-20261206/docker-compose.notifications.yml stop discord-logs
+```
+
 ### Live vs Shadow row
 
 Below **Account**, this row always shows both bots and ignores the **Strategy** selector. Live is an execution test, so the question is whether live's decisions and fills match shadow's, not whether it makes money.
