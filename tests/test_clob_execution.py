@@ -406,6 +406,50 @@ def test_shadow_fill_records_fee_from_schedule():
     assert abs((result.fee_usd or 0.0) - 0.35) < 1e-9
 
 
+def test_shadow_buy_stops_at_the_limit_a_live_order_carries():
+    client = ExecutionClient(mode="shadow", clob_client=MagicMock(spec=[]))
+    book = OrderBook(token_id="yes", asks=[BookLevel(0.40, 30), BookLevel(0.68, 100)], tick_size="0.01")
+
+    # $20 sweeps to 0.68 (average 0.48); a live FAK limited at 0.65 takes only the 0.40 level.
+    result = client.buy_yes("yes", 20.0, book, max_price=0.65, fee=DEFAULT_CRYPTO_FEE)
+
+    assert result.success is True
+    assert result.filled_shares == pytest.approx(30.0)
+    assert result.filled_usd == pytest.approx(12.0)
+    assert result.complete is False
+
+
+def test_shadow_sell_stops_at_the_average_price_live_sells_at():
+    client = ExecutionClient(mode="shadow", clob_client=MagicMock(spec=[]))
+    book = OrderBook(token_id="yes", bids=[BookLevel(0.60, 10), BookLevel(0.50, 10)], tick_size="0.01")
+
+    # Live's limit is the sweep's average, 0.55: the 0.50 bid stays unfilled.
+    result = client.sell_yes("yes", 20.0, book, fee=DEFAULT_CRYPTO_FEE)
+
+    assert result.filled_shares == pytest.approx(10.0)
+    assert result.avg_price == pytest.approx(0.60)
+    assert result.complete is False
+
+
+def test_simulated_limit_is_rounded_down_to_the_tick_like_the_sdk():
+    client = ExecutionClient(mode="shadow", clob_client=MagicMock(spec=[]))
+    book = OrderBook(token_id="yes", bids=[BookLevel(0.66, 10), BookLevel(0.65, 10)], tick_size="0.01")
+
+    # Average 0.655 is signed as 0.65, so the 0.65 bid is in reach and the sell completes.
+    result = client.sell_yes("yes", 20.0, book, fee=DEFAULT_CRYPTO_FEE)
+
+    assert result.filled_shares == pytest.approx(20.0)
+    assert result.complete is True
+
+
+def test_get_order_book_reads_the_tick_size():
+    raw = {"bids": [{"price": "0.5", "size": "10"}], "asks": [], "tick_size": "0.001"}
+    fake_client = MagicMock()
+    fake_client.get_order_book.return_value = raw
+
+    assert ExecutionClient(mode="paper", clob_client=fake_client).get_order_book("yes").tick_size == "0.001"
+
+
 def test_market_fee_supports_legacy_market_info_scalar():
     fake_client = MagicMock(spec=[])
     fake_client.getClobMarketInfo = lambda _condition_id: {"feeRate": "1000"}
