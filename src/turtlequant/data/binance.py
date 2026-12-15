@@ -5,7 +5,6 @@ import threading
 import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import UTC, datetime
-from pathlib import Path
 from typing import Iterable
 
 import pandas as pd
@@ -90,9 +89,6 @@ _INTERVAL_SECONDS: dict[str, int] = {
     "1d": 86400,
 }
 
-SYMBOLS = ["BTCUSDT", "ETHUSDT"]
-INTERVALS = ["5m", "15m", "1h", "4h"]
-START = datetime(2022, 1, 1, tzinfo=UTC)
 MAX_LIMIT = 1000
 _THREAD_LOCAL = threading.local()
 
@@ -498,24 +494,3 @@ def fetch_latest_closes(symbols: Iterable[str], interval: str = "5m") -> dict[st
             for symbol, price in (future.result() for future in as_completed([pool.submit(fetch, s) for s in symbols]))
             if price is not None
         }
-
-
-def main() -> None:
-    start_ms = int(START.timestamp() * 1000)
-    end_ms = int(datetime.now(tz=UTC).timestamp() * 1000)
-
-    data_dir = Path("data")
-    data_dir.mkdir(exist_ok=True)
-
-    for symbol in SYMBOLS:
-        asset = symbol.replace("USDT", "").lower()
-        for interval in INTERVALS:
-            print(f"Fetching {symbol} {interval}...")
-            df = fetch_klines(symbol, interval, start_ms, end_ms)
-            out = data_dir / f"{asset}_{interval}.parquet"
-            df.to_parquet(out, index=False)
-            print(f"Saved {len(df):,} candles -> {out}")
-
-
-if __name__ == "__main__":
-    main()

@@ -706,7 +706,7 @@ class Trader:
             else None
         )
         fee = self.executor.get_market_fee(pos.condition_id, pos.token_id)
-        result = self.executor.sell_yes(  # token-agnostic: sells whichever token is held
+        result = self.executor.sell(  # whichever outcome token is held
             pos.token_id, shares, book, fee=fee if fee is not None else DEFAULT_CRYPTO_FEE,
             condition_id=pos.condition_id,
         )
@@ -1173,7 +1173,7 @@ class Trader:
             if self.intents is not None and self.live
             else None
         )
-        result = self.executor.buy_yes(  # token-agnostic: buys the chosen side's token
+        result = self.executor.buy(  # the chosen side's outcome token
             side.token_id,
             plan.size_usd,
             book,

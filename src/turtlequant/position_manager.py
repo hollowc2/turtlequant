@@ -63,12 +63,12 @@ class Position:
     expiry_iso: str  # ISO 8601 UTC
     option_type: str  # an OptionType value: "european", "barrier", "range", ...
     yes_token_id: str
-    entry_price: float  # what we paid per YES token
+    entry_price: float  # what one share of the held token cost
     size_usd: float  # notional size in USD
     model_prob_at_entry: float
     edge_at_entry: float
     opened_at: str  # ISO 8601 UTC
-    token_size: float = 0.0  # YES shares actually filled
+    token_size: float = 0.0  # shares of the held token actually filled
     fill_confirmed: bool = False  # True once the order is confirmed filled
     status: str = "open"  # "open" | "pending_redemption"
     resolution_price: float | None = None
@@ -283,11 +283,11 @@ class PositionManager:
         *,
         exit_fee_usd: float | None = None,
     ) -> tuple[Position | None, float]:
-        """Close a position and return (position, realised_pnl).
+        """Close ``filled_shares`` of a position (all when None) and return (position, realised_pnl).
 
-        P&L formula:
-            tokens_held = size_usd / entry_price
-            pnl         = (exit_price - entry_price) * tokens_held
+        P&L is ``(exit_price - entry_price) * shares``, less the closed shares'
+        share of the entry fee and the exit fee. A partial close keeps the
+        remainder open with its cost and entry fee reduced pro rata.
         """
         pos = self._positions.get(market_id)
         pnl = 0.0

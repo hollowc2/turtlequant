@@ -92,7 +92,8 @@ def test_sampling_captures_both_real_token_books_without_consensus_filter_or_ord
             self.tokens.append(token)
             return OrderBook(token,bids=[BookLevel(.2,10)],asks=[BookLevel(.3,20)])
         def get_market_fee(self,*args): return FeeSchedule(.07)
-        def buy_yes(self,*args): pytest.fail("research must not trade")
+        def buy(self,*args): pytest.fail("research must not trade")
+        def sell(self,*args): pytest.fail("research must not trade")
     class Minutes:
         def update(self,*args): return {}
         def touch(self,*args): return {"state":"unknown"}

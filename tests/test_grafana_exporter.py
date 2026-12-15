@@ -12,7 +12,15 @@ assert _SPEC is not None
 grafana_exporter = importlib.util.module_from_spec(_SPEC)
 assert _SPEC.loader is not None
 _SPEC.loader.exec_module(grafana_exporter)
-_effective_close_events = grafana_exporter._effective_close_events
+
+
+def _effective_close_events(events):
+    """Close events as the exporter's running HistoryStats builds them."""
+    stats = grafana_exporter.HistoryStats()
+    for event in events:
+        stats.add(event)
+    return stats.effective_close
+
 TurtleQuantCollector = grafana_exporter.TurtleQuantCollector
 
 

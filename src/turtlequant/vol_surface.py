@@ -9,6 +9,7 @@ Deribit IV refresh: every 5 minutes (stays well within rate limits).
 from __future__ import annotations
 
 import logging
+import math
 import os
 import re
 import time
@@ -29,6 +30,8 @@ _DERIBIT_REFRESH_SECS = 300  # 5 minutes
 _DERIBIT_FAILURE_RETRY_SECS = 60
 _DERIBIT_WARNING_COOLDOWN_SECS = 300
 _REALIZED_LOOKBACK_DAYS = 30
+# Used when neither Deribit nor realized vol is available (reported as "wide_fallback").
+_WIDE_FALLBACK_VOL = 0.80
 _TOKEN_EXPIRY_SECS = 850  # Deribit tokens last ~900s; refresh before expiry
 
 _ASSET_TO_DERIBIT_CCY: dict[str, str] = {
@@ -103,13 +106,14 @@ class VolSurface:
                 self.last_source = "deribit"
                 return iv
         # Fallback
-        rv = self._get_realized_vol()
-        self.last_source = "stale" if stale else "wide_fallback" if rv == 0.80 else "realized"
-        logger.info(
-            "Using realized vol fallback for %s: σ=%.3f (no Deribit data for K=%.0f)",
-            self.asset.upper(),
-            rv,
-            strike,
+        rv, source = self._get_realized_vol()
+        self.last_source = "stale" if stale else source
+        # Once per cooldown, not once per market: during a Deribit outage every
+        # market of a scan lands here.
+        self._log_throttled(
+            logging.INFO, f"fallback:{self.last_source}",
+            "Using %s vol fallback for %s: σ=%.3f (no usable Deribit data, e.g. K=%.0f)",
+            self.last_source, self.asset.upper(), rv, strike,
         )
         return rv
 
@@ -281,10 +285,14 @@ class VolSurface:
         return self._session.get(url, timeout=REQUEST_TIMEOUT, **kwargs)
 
     def _log_warning(self, key: str, msg: str, *args: object) -> None:
+        self._log_throttled(logging.WARNING, key, msg, *args)
+
+    def _log_throttled(self, level: int, key: str, msg: str, *args: object) -> None:
+        """Log at ``level`` once per cooldown for ``key``; repeats go to debug."""
         now = time.time()
         last = self._last_warning_at.get(key, 0.0)
         if now - last >= _DERIBIT_WARNING_COOLDOWN_SECS:
-            logger.warning(msg, *args)
+            logger.log(level, msg, *args)
             self._last_warning_at[key] = now
         else:
             logger.debug(msg, *args)
@@ -325,39 +333,36 @@ class VolSurface:
     # Realized vol fallback
     # ------------------------------------------------------------------
 
-    def _get_realized_vol(self) -> float:
-        """30-day realized vol from Binance daily closes."""
+    def _get_realized_vol(self) -> tuple[float, str]:
+        """30-day realized vol from Binance daily closes, and its source.
+
+        The source is "realized", or "wide_fallback" when no closes are
+        available and the fixed _WIDE_FALLBACK_VOL is used instead.
+        """
         cache_key = f"{self.asset}_{datetime.now(UTC).date()}"
         if cache_key in self._realized_vol_cache:
-            return self._realized_vol_cache[cache_key]
+            return self._realized_vol_cache[cache_key], "realized"
 
-        from turtlequant.data.binance import ASSET_TO_SYMBOL
+        from turtlequant.data.binance import ASSET_TO_SYMBOL, fetch_klines
 
         symbol = ASSET_TO_SYMBOL.get(self.asset)
         if symbol is None:
-            return 0.80  # wide fallback
-
+            return _WIDE_FALLBACK_VOL, "wide_fallback"
         try:
-            from turtlequant.data.binance import fetch_klines
-
             end_ms = int(datetime.now(UTC).timestamp() * 1000)
             start_ms = end_ms - _REALIZED_LOOKBACK_DAYS * 86_400_000
             df = fetch_klines(symbol, "1d", start_ms, end_ms)
-            if df.empty:
-                return 0.80
-            closes = df["close"].astype(float).values
+            closes = df["close"].astype(float).values if not df.empty else []
             if len(closes) < 5:
-                return 0.80
+                return _WIDE_FALLBACK_VOL, "wide_fallback"
             log_returns = np.log(closes[1:] / closes[:-1])
             rv = float(np.std(log_returns) * np.sqrt(365))
             self._realized_vol_cache[cache_key] = rv
             logger.info("Realized vol for %s: %.3f (30d)", self.asset.upper(), rv)
-            return rv
+            return rv, "realized"
         except Exception as exc:
-            logger.warning(
-                "Realized vol fetch failed for %s: %s", self.asset.upper(), exc
-            )
-            return 0.80
+            logger.warning("Realized vol fetch failed for %s: %s", self.asset.upper(), exc)
+            return _WIDE_FALLBACK_VOL, "wide_fallback"
 
 
 # ---------------------------------------------------------------------------
@@ -439,26 +444,20 @@ def _parse_deribit_instrument(name: str) -> tuple[float, datetime, str] | None:
     except ValueError:
         return None
 
-    # Parse date: DDMMMYY (e.g., "30MAR25")
-    try:
-        # Try full year first (if Deribit ever uses DDMMMYYYY)
-        for fmt in ("%d%b%y", "%d%b%Y"):
-            try:
-                dt = datetime.strptime(date_str.upper(), fmt)
-                # Deribit options expire at 08:00 UTC
-                dt = dt.replace(hour=8, tzinfo=UTC)
-                return strike, dt, option_type
-            except ValueError:
-                continue
-    except Exception:
-        pass
+    # Parse date: DDMMMYY (e.g., "30MAR25"), or DDMMMYYYY should Deribit use it.
+    for fmt in ("%d%b%y", "%d%b%Y"):
+        try:
+            dt = datetime.strptime(date_str.upper(), fmt)
+        except ValueError:
+            continue
+        return strike, dt.replace(hour=8, tzinfo=UTC), option_type  # Deribit expiries are 08:00 UTC
     return None
 
 
 def _safe_float(v: object) -> float | None:
     try:
         f = float(v)  # type: ignore[arg-type]
-        return f if not (f != f) else None  # NaN check
+        return None if math.isnan(f) else f
     except (TypeError, ValueError):
         return None
 

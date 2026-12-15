@@ -92,7 +92,7 @@ The bot enters when the edge clears the threshold after crossing the ask. It siz
 | Per-market cap | 10% of NAV | `--max-per-market-pct` |
 | Per-expiry cap | 15% of NAV | `--max-per-expiry-pct` |
 | Total exposure | 40% of NAV | `--max-total-exposure-pct` |
-| Net delta per asset | off in code, **20% in Compose** | `--max-asset-delta-pct` |
+| Net delta per asset | off in code, **60% in Compose** | `--max-asset-delta-pct` |
 | Gross exposure per asset | off | `--max-asset-exposure-pct` |
 | Entry price band | 0.02–0.98 | `--min-entry-price`, `--max-entry-price` |
 | Re-entry cooldown | 2h | `--reentry-cooldown-hours` |
@@ -140,9 +140,9 @@ Paper and shadow modes use only public endpoints and never load a wallet key.
 **Fallback books.** When the CLOB has no book for a token (the fetch fails or returns 404), the executor builds a synthetic book from Gamma's bid/ask, with 1,000,000 shares at each. It is used only to mark positions. No mode fills on it: live rejects it before posting, and paper and shadow reject it the same way. An entry candidate on a fallback book is still journaled (`signal_evaluation`, and `shadow_quote` with its `book_source`), then skipped and counted as `synthetic_book_skipped` in the scan summary. An exit on one holds with `[EXIT_UNFILLED]`, retries on the next reprice, and is counted as `synthetic_book_exits_held`.
 
 Live mode needs these environment variables:
-- `POLYMARKET_PRIVATE_KEY`
-- `POLYMARKET_API_KEY`, `POLYMARKET_API_SECRET`, `POLYMARKET_API_PASSPHRASE`
-- `POLYMARKET_SIGNATURE_TYPE` and `POLYMARKET_FUNDER` (optional, for proxy wallets)
+- `POLYMARKET_PRIVATE_KEY`: the EOA that signs orders
+- `POLYMARKET_SIGNATURE_TYPE=3` and `POLYMARKET_FUNDER`: Polymarket rejects new plain EOAs, so live trades from a deposit wallet (`POLYMARKET_FUNDER`, created by `scripts/setup_deposit_wallet.py`) that holds the pUSD. The bot refuses a non-zero signature type without a funder.
+- `POLYMARKET_API_KEY`, `POLYMARKET_API_SECRET`, `POLYMARKET_API_PASSPHRASE`: optional; derived from the key when unset
 
 ---
 
@@ -169,8 +169,10 @@ Runtime state lives outside the repo:
 | `/opt/turtlequant/state/live-state` | Live-mode state, used by the separate `docker-compose.live.yml` project |
 
 Key files:
-- **`turtlequant-history.jsonl`** is the trade ledger: `open`, `close`, `order` and `failed_order` events with fills and fees.
+- **`turtlequant-history.jsonl`** is the trade ledger: `open`, `close`, `partial_close`, `order` and `failed_order` events with fills and fees, plus audited `pnl_adjustment` corrections and redemption closes. It is never rotated.
+- **`turtlequant-positions.json`** holds NAV, open positions and the accounting outbox (redemptions, receipt repairs and live fills, kept so a crash never applies one twice).
 - **`turtlequant-diagnostics.jsonl`** holds per-scan diagnostics: `scan_summary`, `signal_evaluation` and `shadow_quote`. It rotates when it reaches a size limit.
+- **`turtlequant-marks.jsonl`** holds the 15-minute `market_marks` snapshots that `scripts/evaluate_models.py` scores. It rotates too.
 
 See [docs/OPS.md](docs/OPS.md#state-files-and-growth) for file growth and retention.
 

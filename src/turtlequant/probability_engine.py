@@ -125,19 +125,11 @@ def barrier_down_probability(
     sigma: float,
     r: float = RISK_FREE_RATE,
 ) -> float:
-    """P(min(S_t) <= K for any t in [0,T]) — downside barrier touch.
+    """P(min(S_t) <= K for any t in [0,T]) — downside barrier touch, K < S0.
 
-    Symmetrical to barrier_probability: by put-call symmetry, the probability
-    of touching a lower barrier K < S0 is equivalent to barrier_probability
-    for an up-barrier with S0' = K²/S0 (reflection). We use the direct formula:
+    The first-passage result for a lower barrier, mirroring barrier_probability:
 
-        P(min S_t <= K) = N(-d_plus) + (K/S0)^(2μ/σ²+2) × N(d_minus')
-
-    Standard result (e.g. Shreve): same reflection formula but for lower barrier.
-
-        P = N((log(S0/K) - μT)/(σ√T)) ... Actually:
-
-    P(τ_K^- <= T) = N((log(K/S0) + μT)/(σ√T)) + (K/S0)^(2μ/σ²) × N((log(K/S0) - μT)/(σ√T))
+        P = N((log(K/S0) - μT) / (σ√T)) + (K/S0)^(2μ/σ²) × N((log(K/S0) + μT) / (σ√T))
 
     where μ = r - σ²/2.
     """
@@ -188,7 +180,7 @@ def compute_probability(params: MarketParams, spot: float, sigma: float, *, as_o
     elif params.option_type == OptionType.BARRIER_DOWN:
         prob = barrier_down_probability(spot, params.strike, T, sigma)
     else:
-        prob = digital_probability(spot, params.strike, T, sigma)
+        raise ValueError(f"no pricing for option type {params.option_type!r}")
 
     logger.debug(
         "%s %s %s K=%.0f T=%.4fy σ=%.3f → model_p=%.4f",

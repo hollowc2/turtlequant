@@ -97,7 +97,7 @@ def test_failed_exit_when_no_executable_bid_depth():
     client = ExecutionClient(mode="paper")
     book = OrderBook(token_id="yes", bids=[], asks=[BookLevel(0.50, 100)])
 
-    result = client.sell_yes("yes", 10, book)
+    result = client.sell("yes", 10, book)
 
     assert result.success is False
     assert result.filled_shares == 0
@@ -270,7 +270,7 @@ def test_live_sell_records_actual_partial_fill_from_clob_response():
     }
     client = ExecutionClient(mode="live", allow_live=True, clob_client=fake_client)
 
-    result = client.sell_yes("yes", 25.0, book, condition_id=_V1_CONDITION)
+    result = client.sell("yes", 25.0, book, condition_id=_V1_CONDITION)
 
     assert result.side == OrderSide.SELL
     assert result.success is True
@@ -290,7 +290,7 @@ def test_live_buy_uses_confirmed_fixed_point_amounts_and_price_limit():
         "makingAmount": "9", "takingAmount": "20",
     }
 
-    result = ExecutionClient(mode="live", allow_live=True, clob_client=fake_client).buy_yes(
+    result = ExecutionClient(mode="live", allow_live=True, clob_client=fake_client).buy(
         "yes", 10.0, book, max_price=0.50, condition_id=_V1_CONDITION
     )
 
@@ -303,7 +303,7 @@ def test_live_ambiguous_response_never_uses_estimated_fill():
     fake_client = _live_clob()
     fake_client.post_order.return_value = {"success": True, "status": "delayed"}
 
-    result = ExecutionClient(mode="live", allow_live=True, clob_client=fake_client).buy_yes(
+    result = ExecutionClient(mode="live", allow_live=True, clob_client=fake_client).buy(
         "yes", 10.0, book, max_price=0.50, condition_id=_V1_CONDITION
     )
 
@@ -316,7 +316,7 @@ def test_live_rejects_synthetic_book_before_order_submission():
     book = OrderBook(token_id="yes", asks=[BookLevel(0.45, 100)], source="synthetic")
     fake_client = MagicMock()
 
-    result = ExecutionClient(mode="live", allow_live=True, clob_client=fake_client).buy_yes(
+    result = ExecutionClient(mode="live", allow_live=True, clob_client=fake_client).buy(
         "yes", 10.0, book, max_price=0.50
     )
 
@@ -330,7 +330,7 @@ def test_simulated_modes_refuse_a_synthetic_book_as_live_does(mode):
     book = synthetic_book("yes", bid=0.40, ask=0.45)
     client = ExecutionClient(mode=mode, clob_client=MagicMock())
 
-    for result in (client.buy_yes("yes", 10.0, book), client.sell_yes("yes", 10.0, book)):
+    for result in (client.buy("yes", 10.0, book), client.sell("yes", 10.0, book)):
         assert result.success is False and result.filled_shares == 0.0
         assert "real CLOB book" in result.error
         assert result.sent is False and result.broker_failure is False
@@ -400,7 +400,7 @@ def test_shadow_fill_records_fee_from_schedule():
     client = ExecutionClient(mode="shadow", clob_client=MagicMock(spec=[]))
     book = OrderBook(token_id="yes", asks=[BookLevel(0.50, 100)])
 
-    result = client.buy_yes("yes", 10.0, book, fee=DEFAULT_CRYPTO_FEE)
+    result = client.buy("yes", 10.0, book, fee=DEFAULT_CRYPTO_FEE)
 
     # 20 shares * 0.07 * 0.25
     assert abs((result.fee_usd or 0.0) - 0.35) < 1e-9
@@ -411,7 +411,7 @@ def test_shadow_buy_stops_at_the_limit_a_live_order_carries():
     book = OrderBook(token_id="yes", asks=[BookLevel(0.40, 30), BookLevel(0.68, 100)], tick_size="0.01")
 
     # $20 sweeps to 0.68 (average 0.48); a live FAK limited at 0.65 takes only the 0.40 level.
-    result = client.buy_yes("yes", 20.0, book, max_price=0.65, fee=DEFAULT_CRYPTO_FEE)
+    result = client.buy("yes", 20.0, book, max_price=0.65, fee=DEFAULT_CRYPTO_FEE)
 
     assert result.success is True
     assert result.filled_shares == pytest.approx(30.0)
@@ -424,7 +424,7 @@ def test_shadow_sell_stops_at_the_average_price_live_sells_at():
     book = OrderBook(token_id="yes", bids=[BookLevel(0.60, 10), BookLevel(0.50, 10)], tick_size="0.01")
 
     # Live's limit is the sweep's average, 0.55: the 0.50 bid stays unfilled.
-    result = client.sell_yes("yes", 20.0, book, fee=DEFAULT_CRYPTO_FEE)
+    result = client.sell("yes", 20.0, book, fee=DEFAULT_CRYPTO_FEE)
 
     assert result.filled_shares == pytest.approx(10.0)
     assert result.avg_price == pytest.approx(0.60)
@@ -436,7 +436,7 @@ def test_simulated_limit_is_rounded_down_to_the_tick_like_the_sdk():
     book = OrderBook(token_id="yes", bids=[BookLevel(0.66, 10), BookLevel(0.65, 10)], tick_size="0.01")
 
     # Average 0.655 is signed as 0.65, so the 0.65 bid is in reach and the sell completes.
-    result = client.sell_yes("yes", 20.0, book, fee=DEFAULT_CRYPTO_FEE)
+    result = client.sell("yes", 20.0, book, fee=DEFAULT_CRYPTO_FEE)
 
     assert result.filled_shares == pytest.approx(20.0)
     assert result.complete is True
@@ -460,7 +460,7 @@ def test_market_fee_supports_legacy_market_info_scalar():
 def test_paper_sell_without_bids_is_not_a_broker_failure():
     book = OrderBook(token_id="yes", asks=[BookLevel(0.45, 100)])
 
-    result = ExecutionClient(mode="paper", clob_client=MagicMock()).sell_yes("yes", 10.0, book)
+    result = ExecutionClient(mode="paper", clob_client=MagicMock()).sell("yes", 10.0, book)
 
     assert result.success is False
     assert result.broker_failure is False
@@ -469,7 +469,7 @@ def test_paper_sell_without_bids_is_not_a_broker_failure():
 def test_live_pre_send_rejection_is_not_a_broker_failure():
     book = OrderBook(token_id="yes", asks=[BookLevel(0.45, 100)], source="synthetic")
 
-    result = ExecutionClient(mode="live", allow_live=True, clob_client=MagicMock()).buy_yes(
+    result = ExecutionClient(mode="live", allow_live=True, clob_client=MagicMock()).buy(
         "yes", 10.0, book, max_price=0.50
     )
 
@@ -482,7 +482,7 @@ def test_live_submission_exception_is_an_ambiguous_broker_failure():
     fake_client = _live_clob()
     fake_client.post_order.side_effect = TimeoutError("read timed out")
 
-    result = ExecutionClient(mode="live", allow_live=True, clob_client=fake_client).buy_yes(
+    result = ExecutionClient(mode="live", allow_live=True, clob_client=fake_client).buy(
         "yes", 10.0, book, max_price=0.50, condition_id=_V1_CONDITION
     )
 
@@ -584,7 +584,7 @@ def test_v1_market_order_is_signed_by_token_id():
     fake_client = _live_clob(_V1_MARKET_INFO)
     fake_client.post_order.return_value = _matched()
 
-    ExecutionClient(mode="live", allow_live=True, clob_client=fake_client).buy_yes(
+    ExecutionClient(mode="live", allow_live=True, clob_client=fake_client).buy(
         "yes", 10.0, book, max_price=0.50, condition_id=_V1_CONDITION
     )
 
@@ -599,7 +599,7 @@ def test_live_fill_records_market_fee_instead_of_global_fallback():
         "success": True, "status": "matched", "orderID": "fill",
         "takingAmount": "6.116505", "makingAmount": "1.89",
     }
-    result = ExecutionClient(mode="live", allow_live=True, clob_client=broker).buy_yes(
+    result = ExecutionClient(mode="live", allow_live=True, clob_client=broker).buy(
         "yes", 1.89, book, max_price=0.31, condition_id=_V1_CONDITION,
         fee=DEFAULT_CRYPTO_FEE,
     )
@@ -617,10 +617,10 @@ def test_v2_market_order_is_signed_by_position_id_for_exchange_v3(side):
     client = ExecutionClient(mode="live", allow_live=True, clob_client=fake_client)
 
     if side == "buy":
-        client.buy_yes(_V2_YES, 10.0, book, max_price=0.95, condition_id=_V2_CONDITION)
+        client.buy(_V2_YES, 10.0, book, max_price=0.95, condition_id=_V2_CONDITION)
     else:
         fake_client.post_order.return_value = {**_matched(), "makingAmount": "10", "takingAmount": "8.5"}
-        client.sell_yes(_V2_YES, 10.0, book, condition_id=_V2_CONDITION)
+        client.sell(_V2_YES, 10.0, book, condition_id=_V2_CONDITION)
 
     order_args = fake_client.create_market_order.call_args.args[0]
     assert (order_args.token_id, order_args.position_id) == (None, _V2_YES)
@@ -641,7 +641,7 @@ def test_order_on_a_market_of_unknown_version_is_not_signed(market_info, conditi
     book = OrderBook(token_id="yes", bids=[BookLevel(0.40, 100)], asks=[BookLevel(0.45, 100)])
     fake_client = _live_clob(market_info)
 
-    result = ExecutionClient(mode="live", allow_live=True, clob_client=fake_client).buy_yes(
+    result = ExecutionClient(mode="live", allow_live=True, clob_client=fake_client).buy(
         "yes", 10.0, book, max_price=0.50, condition_id=condition_id
     )
 
@@ -655,7 +655,7 @@ def test_order_when_market_info_lookup_fails_is_not_signed():
     fake_client = _live_clob()
     fake_client.get_clob_market_info.side_effect = _PolyApiError(None, "Request exception!")
 
-    result = ExecutionClient(mode="live", allow_live=True, clob_client=fake_client).buy_yes(
+    result = ExecutionClient(mode="live", allow_live=True, clob_client=fake_client).buy(
         "yes", 10.0, book, max_price=0.50, condition_id=_V1_CONDITION
     )
 
@@ -695,7 +695,7 @@ def test_order_the_clob_refuses_is_rejected_not_ambiguous(status_code, message):
     fake_client = _live_clob()
     fake_client.post_order.side_effect = _PolyApiError(status_code, message)
 
-    result = ExecutionClient(mode="live", allow_live=True, clob_client=fake_client).buy_yes(
+    result = ExecutionClient(mode="live", allow_live=True, clob_client=fake_client).buy(
         "yes", 10.0, book, max_price=0.50, condition_id=_V1_CONDITION
     )
 
@@ -721,7 +721,7 @@ def test_order_whose_outcome_is_unknown_stays_ambiguous(exc):
     fake_client = _live_clob()
     fake_client.post_order.side_effect = exc
 
-    result = ExecutionClient(mode="live", allow_live=True, clob_client=fake_client).buy_yes(
+    result = ExecutionClient(mode="live", allow_live=True, clob_client=fake_client).buy(
         "yes", 10.0, book, max_price=0.50, condition_id=_V1_CONDITION
     )
 
@@ -745,7 +745,7 @@ def test_order_that_fails_to_build_is_not_sent():
     fake_client = _live_clob()
     fake_client.create_market_order.side_effect = Exception("invalid price (0.995), min: 0.01 - max: 0.99")
 
-    result = ExecutionClient(mode="live", allow_live=True, clob_client=fake_client).sell_yes(
+    result = ExecutionClient(mode="live", allow_live=True, clob_client=fake_client).sell(
         "yes", 10.0, book, condition_id=_V1_CONDITION
     )
 
@@ -759,7 +759,7 @@ def test_order_refused_for_a_stale_exchange_version_is_rebuilt_and_posted_once_m
     fake_client = _live_clob()
     fake_client.post_order.side_effect = [{"error": "order_version_mismatch"}, _matched()]
 
-    result = ExecutionClient(mode="live", allow_live=True, clob_client=fake_client).buy_yes(
+    result = ExecutionClient(mode="live", allow_live=True, clob_client=fake_client).buy(
         "yes", 10.0, book, max_price=0.50, condition_id=_V1_CONDITION
     )
 
@@ -773,7 +773,7 @@ def test_a_second_version_refusal_is_not_retried_again():
     fake_client = _live_clob()
     fake_client.post_order.return_value = {"error": "order_version_mismatch"}
 
-    result = ExecutionClient(mode="live", allow_live=True, clob_client=fake_client).buy_yes(
+    result = ExecutionClient(mode="live", allow_live=True, clob_client=fake_client).buy(
         "yes", 10.0, book, max_price=0.50, condition_id=_V1_CONDITION
     )
 

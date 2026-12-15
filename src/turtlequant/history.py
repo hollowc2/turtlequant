@@ -1,6 +1,6 @@
 """Append-only TurtleQuant history with legacy JSON compatibility.
 
-Two journals:
+Three journals:
 
 * ``turtlequant-history.jsonl`` — trade and ops events (open, close, order,
   failed_order, entry_gate, ...). Small, fsynced, never rotated: it is the

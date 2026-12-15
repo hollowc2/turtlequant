@@ -17,6 +17,12 @@ logger = logging.getLogger(__name__)
 
 POLYMARKET_CLOB_HOST = "https://clob.polymarket.com"
 _BOOK_RETRIES = 2
+_BOOK_RETRY_BACKOFF_SECS = 0.5
+_BOOK_WARNING_COOLDOWN_SECS = 5 * 60
+# Every mode refuses to fill on a fallback book: its 1,000,000 shares at
+# Gamma's top of book is depth nobody is offering. Paper and shadow reject it
+# exactly as live does before posting, so their fills are ones live could get.
+_NO_REAL_BOOK = "orders require a real CLOB book"
 _AMOUNT_SCALE = Decimal("1000000")
 # A fill may round up a cent or so past the request; much more is a units error.
 _FILL_OVERSHOOT = 1.02
@@ -85,12 +91,6 @@ def _polymarket_env() -> tuple[str, str, str, str, int, str]:
             or os.getenv("DEPOSIT_WALLET_ADDRESS", "")
         )
     return private_key, api_key, api_secret, api_passphrase, signature_type, funder
-_BOOK_RETRY_BACKOFF_SECS = 0.5
-_BOOK_WARNING_COOLDOWN_SECS = 5 * 60
-# Every mode refuses to fill on a fallback book: its 1,000,000 shares at
-# Gamma's top of book is depth nobody is offering. Paper and shadow reject it
-# exactly as live does before posting, so their fills are ones live could get.
-_NO_REAL_BOOK = "orders require a real CLOB book"
 
 
 class OrderSide(str, Enum):
@@ -465,7 +465,7 @@ class ExecutionClient:
         else:
             logger.debug(msg, *args)
 
-    def buy_yes(
+    def buy(
         self, token_id: str, amount_usd: float, book: OrderBook, *,
         max_price: float | None = None, fee: FeeSchedule | None = None, condition_id: str = "",
     ) -> ExecutionResult:
@@ -481,7 +481,7 @@ class ExecutionClient:
             estimate=estimate, book=book, limit_price=max_price, condition_id=condition_id, fee=fee,
         )
 
-    def sell_yes(
+    def sell(
         self, token_id: str, shares: float, book: OrderBook, *,
         min_price: float | None = None, fee: FeeSchedule | None = None, condition_id: str = "",
     ) -> ExecutionResult:

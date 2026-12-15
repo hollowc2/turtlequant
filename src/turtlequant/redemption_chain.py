@@ -138,6 +138,21 @@ def payout_matched(logs, pos, ledger=CTF):
     return False
 
 
+def builder_headers(method, path, body=""):
+    """Polymarket builder-API auth headers: HMAC-SHA256 over timestamp, method, path and body."""
+    stamp = str(int(time.time()))
+    secret = base64.urlsafe_b64decode(os.environ["POLY_BUILDER_SECRET"])
+    signature = base64.urlsafe_b64encode(
+        hmac.new(secret, (stamp + method + path + body).encode(), hashlib.sha256).digest()
+    ).decode()
+    return {
+        "POLY_BUILDER_API_KEY": os.environ["POLY_BUILDER_API_KEY"],
+        "POLY_BUILDER_PASSPHRASE": os.environ["POLY_BUILDER_PASSPHRASE"],
+        "POLY_BUILDER_TIMESTAMP": stamp,
+        "POLY_BUILDER_SIGNATURE": signature,
+    }
+
+
 class DepositWalletChain:
     def __init__(self, state_dir, *, confirmations=64):
         self.state_dir = state_dir
@@ -590,20 +605,7 @@ class DepositWalletChain:
             {**request, "signature": "0x" + signed.signature.hex()},
             separators=(",", ":"),
         )
-        stamp = str(int(time.time()))
-        secret = base64.urlsafe_b64decode(os.environ["POLY_BUILDER_SECRET"])
-        signature = base64.urlsafe_b64encode(
-            hmac.new(
-                secret, (stamp + "POST/submit" + body).encode(), hashlib.sha256
-            ).digest()
-        ).decode()
-        headers = {
-            "POLY_BUILDER_API_KEY": os.environ["POLY_BUILDER_API_KEY"],
-            "POLY_BUILDER_PASSPHRASE": os.environ["POLY_BUILDER_PASSPHRASE"],
-            "POLY_BUILDER_TIMESTAMP": stamp,
-            "POLY_BUILDER_SIGNATURE": signature,
-            "Content-Type": "application/json",
-        }
+        headers = {**builder_headers("POST", "/submit", body), "Content-Type": "application/json"}
         r = self.session.post(
             RELAYER + "/submit", data=body, headers=headers, timeout=20, allow_redirects=False
         )
@@ -619,21 +621,9 @@ class DepositWalletChain:
         receipt = self.receipt(h) if h else None
         if not receipt and row.get("transaction_id"):
             path = "/v1/account/transactions/" + row["transaction_id"]
-            stamp = str(int(time.time()))
-            secret = base64.urlsafe_b64decode(os.environ["POLY_BUILDER_SECRET"])
-            signature = base64.urlsafe_b64encode(
-                hmac.new(
-                    secret, (stamp + "GET" + path).encode(), hashlib.sha256
-                ).digest()
-            ).decode()
             r = self.session.get(
                 RELAYER + path,
-                headers={
-                    "POLY_BUILDER_API_KEY": os.environ["POLY_BUILDER_API_KEY"],
-                    "POLY_BUILDER_PASSPHRASE": os.environ["POLY_BUILDER_PASSPHRASE"],
-                    "POLY_BUILDER_TIMESTAMP": stamp,
-                    "POLY_BUILDER_SIGNATURE": signature,
-                },
+                headers=builder_headers("GET", path),
                 timeout=20,
                 allow_redirects=False,
             )

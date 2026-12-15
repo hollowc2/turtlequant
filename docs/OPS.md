@@ -213,21 +213,6 @@ The exporter reads the history and diagnostics files incrementally.
 - It copes with partly written lines, truncation and rotation.
 - Its shadow-soak ratios cover only the diagnostics that are still kept.
 
-### One-off migration: split old history
-
-History written before 2026-09-25 also contains diagnostics. To split them out, stop the bot first:
-
-```bash
-docker compose stop turtlequant-bot
-uv run python scripts/split_history.py --state-dir /opt/turtlequant/state --dry-run
-uv run python scripts/split_history.py --state-dir /opt/turtlequant/state
-docker compose start turtlequant-bot
-```
-
-Trade events stay in place. The old diagnostics are gzipped to `turtlequant-diagnostics-archive-<ts>.jsonl.gz`, or deleted if you pass `--drop-diagnostics`.
-
-The original file is kept as a `.bak-<ts>` hard link. Delete it once the dashboard and performance page look right.
-
 ---
 
 ## Backup and Rollback
@@ -263,7 +248,6 @@ docker compose up -d
 | `calibrate_turtlequant.py` | Checks `probability_engine` calibration on simulated contracts using historical OHLCV and realized vol. **It does not test the model that trades** |
 | `exit_counterfactual.py` | Compares each past exit with what holding to resolution would have paid |
 | `order_intents.py` | Lists and resolves live order intents (see [Order-intent journal](#order-intent-journal)) |
-| `split_history.py` | One-off split of diagnostics out of history (see [above](#one-off-migration-split-old-history)) |
 | `migrate_pusd_v2.py` | One-time USDC.e → pUSD migration (see [Live trading](#live-trading-clob-v2)) |
 | `derive_clob_api_creds.py` | Derives CLOB API credentials from the wallet key |
 | `reconcile_nav.py` | Compares bookkeeping NAV with the actual CLOB balance |
