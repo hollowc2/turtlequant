@@ -261,7 +261,7 @@ def test_live_sell_records_actual_partial_fill_from_clob_response():
         asks=[BookLevel(0.45, 100)],
     )
     fake_client = _live_clob()
-    fake_client.create_and_post_market_order.return_value = {
+    fake_client.post_order.return_value = {
         "success": True,
         "status": "matched",
         "orderID": "order-1",
@@ -279,13 +279,13 @@ def test_live_sell_records_actual_partial_fill_from_clob_response():
     assert result.filled_usd == 4.0
     assert result.avg_price == 0.4
     assert result.order_id == "order-1"
-    fake_client.create_and_post_market_order.assert_called_once()
+    fake_client.post_order.assert_called_once()
 
 
 def test_live_buy_uses_confirmed_fixed_point_amounts_and_price_limit():
     book = OrderBook(token_id="yes", bids=[BookLevel(0.40, 100)], asks=[BookLevel(0.45, 100)])
     fake_client = _live_clob()
-    fake_client.create_and_post_market_order.return_value = {
+    fake_client.post_order.return_value = {
         "success": True, "status": "matched", "orderID": "order-2",
         "makingAmount": "9", "takingAmount": "20",
     }
@@ -295,13 +295,13 @@ def test_live_buy_uses_confirmed_fixed_point_amounts_and_price_limit():
     )
 
     assert (result.success, result.filled_usd, result.filled_shares, result.avg_price) == (True, 9.0, 20.0, 0.45)
-    assert fake_client.create_and_post_market_order.call_args.kwargs["order_args"].price == 0.50
+    assert fake_client.create_market_order.call_args.args[0].price == 0.50
 
 
 def test_live_ambiguous_response_never_uses_estimated_fill():
     book = OrderBook(token_id="yes", bids=[BookLevel(0.40, 100)], asks=[BookLevel(0.45, 100)])
     fake_client = _live_clob()
-    fake_client.create_and_post_market_order.return_value = {"success": True, "status": "delayed"}
+    fake_client.post_order.return_value = {"success": True, "status": "delayed"}
 
     result = ExecutionClient(mode="live", allow_live=True, clob_client=fake_client).buy_yes(
         "yes", 10.0, book, max_price=0.50, condition_id=_V1_CONDITION
@@ -322,7 +322,7 @@ def test_live_rejects_synthetic_book_before_order_submission():
 
     assert result.success is False
     assert "real CLOB book" in result.error
-    fake_client.create_and_post_market_order.assert_not_called()
+    fake_client.post_order.assert_not_called()
 
 
 @pytest.mark.parametrize("mode", ["paper", "shadow"])
@@ -480,7 +480,7 @@ def test_live_pre_send_rejection_is_not_a_broker_failure():
 def test_live_submission_exception_is_an_ambiguous_broker_failure():
     book = OrderBook(token_id="yes", bids=[BookLevel(0.40, 100)], asks=[BookLevel(0.45, 100)])
     fake_client = _live_clob()
-    fake_client.create_and_post_market_order.side_effect = TimeoutError("read timed out")
+    fake_client.post_order.side_effect = TimeoutError("read timed out")
 
     result = ExecutionClient(mode="live", allow_live=True, clob_client=fake_client).buy_yes(
         "yes", 10.0, book, max_price=0.50, condition_id=_V1_CONDITION
@@ -582,20 +582,20 @@ def _matched():
 def test_v1_market_order_is_signed_by_token_id():
     book = OrderBook(token_id="yes", bids=[BookLevel(0.40, 100)], asks=[BookLevel(0.45, 100)])
     fake_client = _live_clob(_V1_MARKET_INFO)
-    fake_client.create_and_post_market_order.return_value = _matched()
+    fake_client.post_order.return_value = _matched()
 
     ExecutionClient(mode="live", allow_live=True, clob_client=fake_client).buy_yes(
         "yes", 10.0, book, max_price=0.50, condition_id=_V1_CONDITION
     )
 
-    order_args = fake_client.create_and_post_market_order.call_args.kwargs["order_args"]
+    order_args = fake_client.create_market_order.call_args.args[0]
     assert (order_args.token_id, order_args.position_id) == ("yes", None)
 
 
 def test_live_fill_records_market_fee_instead_of_global_fallback():
     book = OrderBook(token_id="yes", bids=[BookLevel(0.292, 100)], asks=[BookLevel(0.309, 100)])
     broker = _live_clob(_V1_MARKET_INFO)
-    broker.create_and_post_market_order.return_value = {
+    broker.post_order.return_value = {
         "success": True, "status": "matched", "orderID": "fill",
         "takingAmount": "6.116505", "makingAmount": "1.89",
     }
@@ -613,16 +613,16 @@ def test_v2_market_order_is_signed_by_position_id_for_exchange_v3(side):
 
     book = OrderBook(token_id=_V2_YES, bids=[BookLevel(0.85, 100)], asks=[BookLevel(0.89, 100)])
     fake_client = _live_clob(_V2_MARKET_INFO)
-    fake_client.create_and_post_market_order.return_value = _matched()
+    fake_client.post_order.return_value = _matched()
     client = ExecutionClient(mode="live", allow_live=True, clob_client=fake_client)
 
     if side == "buy":
         client.buy_yes(_V2_YES, 10.0, book, max_price=0.95, condition_id=_V2_CONDITION)
     else:
-        fake_client.create_and_post_market_order.return_value = {**_matched(), "makingAmount": "10", "takingAmount": "8.5"}
+        fake_client.post_order.return_value = {**_matched(), "makingAmount": "10", "takingAmount": "8.5"}
         client.sell_yes(_V2_YES, 10.0, book, condition_id=_V2_CONDITION)
 
-    order_args = fake_client.create_and_post_market_order.call_args.kwargs["order_args"]
+    order_args = fake_client.create_market_order.call_args.args[0]
     assert (order_args.token_id, order_args.position_id) == (None, _V2_YES)
     # The SDK's own routing: a position_id selects Exchange V3 whatever the global version.
     assert _resolve_order_routing(order_args, 2) == (_V2_YES, 3)
@@ -645,7 +645,7 @@ def test_order_on_a_market_of_unknown_version_is_not_signed(market_info, conditi
         "yes", 10.0, book, max_price=0.50, condition_id=condition_id
     )
 
-    fake_client.create_and_post_market_order.assert_not_called()
+    fake_client.post_order.assert_not_called()
     assert "unknown CLOB market version" in result.error
     assert (result.sent, result.broker_failure) == (False, False)
 
@@ -659,7 +659,7 @@ def test_order_when_market_info_lookup_fails_is_not_signed():
         "yes", 10.0, book, max_price=0.50, condition_id=_V1_CONDITION
     )
 
-    fake_client.create_and_post_market_order.assert_not_called()
+    fake_client.post_order.assert_not_called()
     assert result.sent is False
 
 
@@ -693,7 +693,7 @@ _GEOBLOCK = (
 def test_order_the_clob_refuses_is_rejected_not_ambiguous(status_code, message):
     book = OrderBook(token_id="yes", bids=[BookLevel(0.40, 100)], asks=[BookLevel(0.45, 100)])
     fake_client = _live_clob()
-    fake_client.create_and_post_market_order.side_effect = _PolyApiError(status_code, message)
+    fake_client.post_order.side_effect = _PolyApiError(status_code, message)
 
     result = ExecutionClient(mode="live", allow_live=True, clob_client=fake_client).buy_yes(
         "yes", 10.0, book, max_price=0.50, condition_id=_V1_CONDITION
@@ -719,7 +719,7 @@ def test_order_the_clob_refuses_is_rejected_not_ambiguous(status_code, message):
 def test_order_whose_outcome_is_unknown_stays_ambiguous(exc):
     book = OrderBook(token_id="yes", bids=[BookLevel(0.40, 100)], asks=[BookLevel(0.45, 100)])
     fake_client = _live_clob()
-    fake_client.create_and_post_market_order.side_effect = exc
+    fake_client.post_order.side_effect = exc
 
     result = ExecutionClient(mode="live", allow_live=True, clob_client=fake_client).buy_yes(
         "yes", 10.0, book, max_price=0.50, condition_id=_V1_CONDITION
@@ -735,3 +735,47 @@ def test_sdk_api_exception_exposes_the_status_code_the_classifier_reads():
 
     assert PolyApiException(httpx.Response(400, json={"error": _BAD_SIGNATURE})).status_code == 400
     assert PolyApiException(error_msg="Request exception!").status_code is None
+
+
+def test_order_that_fails_to_build_is_not_sent():
+    # The SDK validates the price and reads the tick size while building the
+    # order; it raised "invalid price (0.995), min: 0.01 - max: 0.99" before
+    # posting anything. That must not leave an ambiguous order behind.
+    book = OrderBook(token_id="yes", bids=[BookLevel(0.40, 100)], asks=[BookLevel(0.45, 100)])
+    fake_client = _live_clob()
+    fake_client.create_market_order.side_effect = Exception("invalid price (0.995), min: 0.01 - max: 0.99")
+
+    result = ExecutionClient(mode="live", allow_live=True, clob_client=fake_client).sell_yes(
+        "yes", 10.0, book, condition_id=_V1_CONDITION
+    )
+
+    assert (result.sent, result.broker_failure, result.status) == (False, False, "failed")
+    assert result.error.startswith("order not sent: invalid price")
+    fake_client.post_order.assert_not_called()
+
+
+def test_order_refused_for_a_stale_exchange_version_is_rebuilt_and_posted_once_more():
+    book = OrderBook(token_id="yes", bids=[BookLevel(0.40, 100)], asks=[BookLevel(0.45, 100)])
+    fake_client = _live_clob()
+    fake_client.post_order.side_effect = [{"error": "order_version_mismatch"}, _matched()]
+
+    result = ExecutionClient(mode="live", allow_live=True, clob_client=fake_client).buy_yes(
+        "yes", 10.0, book, max_price=0.50, condition_id=_V1_CONDITION
+    )
+
+    assert result.success is True
+    assert fake_client.create_market_order.call_count == 2
+    assert fake_client.post_order.call_count == 2
+
+
+def test_a_second_version_refusal_is_not_retried_again():
+    book = OrderBook(token_id="yes", bids=[BookLevel(0.40, 100)], asks=[BookLevel(0.45, 100)])
+    fake_client = _live_clob()
+    fake_client.post_order.return_value = {"error": "order_version_mismatch"}
+
+    result = ExecutionClient(mode="live", allow_live=True, clob_client=fake_client).buy_yes(
+        "yes", 10.0, book, max_price=0.50, condition_id=_V1_CONDITION
+    )
+
+    assert result.success is False and result.sent is True
+    assert fake_client.post_order.call_count == 2

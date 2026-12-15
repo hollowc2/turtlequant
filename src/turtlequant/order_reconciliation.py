@@ -5,7 +5,9 @@ writes the history events a normal one does (``order``, then ``open`` or
 ``close`` / ``partial_close``). They are committed to the positions file's
 accounting outbox in the same write as the position change: a retry after a
 crash finds them there and never applies the fill twice, and
-``project_recovery`` copies them into history idempotently.
+``project_recovery`` copies them into history idempotently. A normal live
+fill commits its open/close under the same key, so a crash between that
+commit and the journal acknowledgement is not applied again either.
 """
 
 from __future__ import annotations
@@ -63,9 +65,17 @@ def _actual_taker_fee(executor: ExecutionClient, intent: OrderIntent, schedule: 
     return float(fee.quantize(Decimal("0.00001"), rounding=ROUND_DOWN))
 
 
+def intent_event_id(intent_id: int, order_id: str, kind: str) -> str:
+    """Outbox key of a live fill's event: unique per intent, broker order and event kind.
+
+    The trader commits a normal fill's open/close under the "fill" key too, so
+    recovery after a crash sees that the fill was already applied.
+    """
+    return f"intent:{intent_id}:{order_id}:{kind}"
+
+
 def recovery_event_id(intent: OrderIntent, kind: str) -> str:
-    """Outbox key of one recovery event: unique per intent, broker order and event kind."""
-    return f"intent:{intent.id}:{intent.order_id}:{kind}"
+    return intent_event_id(intent.id, intent.order_id, kind)
 
 
 def reconcile_intent(
@@ -255,8 +265,7 @@ def _recovery_events(intent: OrderIntent, positions: PositionManager) -> list[di
 def project_recovery(state_dir: Path, events: list[dict[str, Any]]) -> None:
     """Copy committed recovery events into history; safe to repeat. Needs the writer lock."""
     try:
-        for event in events:
-            append_history_once(state_dir, event)
+        append_history_once(state_dir, *events)
     except OSError as exc:
         raise StatePersistenceError(f"history was not persisted: {exc}") from exc
 

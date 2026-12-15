@@ -37,3 +37,13 @@ def test_load_history_skips_only_an_unterminated_last_line(tmp_path):
     (tmp_path / HISTORY_JSONL).write_text('{"event":"open"}\n{"event":"clo\n{"event":"close"}\n')
     with pytest.raises(ValueError):
         load_history(tmp_path)
+
+
+def test_append_history_once_projects_a_batch_in_order_without_duplicates(tmp_path):
+    from turtlequant.history import append_history_once, load_history
+
+    a, b, c = ({"event": "close", "event_id": k, "pnl": 0.0} for k in "abc")
+    append_history_once(tmp_path, a)
+    append_history_once(tmp_path, b, a, c, b)
+
+    assert [e["event_id"] for e in load_history(tmp_path)] == ["a", "b", "c"]

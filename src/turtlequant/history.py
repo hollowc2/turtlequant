@@ -51,16 +51,25 @@ def append_history(state_dir: Path, entry: dict[str, Any]) -> None:
         os.fsync(history.fileno())
 
 
-def append_history_once(state_dir: Path, event: dict) -> None:
-    """Project a durable outbox event, including recovery from a torn last line.
+def append_history_once(state_dir: Path, *events: dict) -> None:
+    """Project durable outbox events, including recovery from a torn last line.
 
-    Requires the state writer lock. Atomic replacement keeps retry safe even if
-    the process dies while writing the history projection.
+    Events already in history (by ``event_id``) are skipped, so a retry is
+    safe; history is read once for the whole batch. Requires the state writer
+    lock. Atomic replacement keeps retry safe even if the process dies while
+    writing the history projection.
     """
-    exists = any(e.get("event_id") == event["event_id"] for e in load_history(state_dir))
+    if not events:
+        return
+    known = {e.get("event_id") for e in load_history(state_dir)}
+    missing = []
+    for event in events:
+        if event["event_id"] not in known:
+            known.add(event["event_id"])
+            missing.append(event)
     path = state_dir / HISTORY_JSONL
     raw = path.read_bytes() if path.exists() else b""
-    if exists and (not raw or raw.endswith(b"\n")):
+    if not missing and (not raw or raw.endswith(b"\n")):
         return
     if raw and not raw.endswith(b"\n"):
         tail = raw.rsplit(b"\n", 1)[-1]
@@ -72,7 +81,7 @@ def append_history_once(state_dir: Path, event: dict) -> None:
     tmp = path.with_suffix(".redemption.tmp")
     with tmp.open("wb") as handle:
         handle.write(raw)
-        if not exists:
+        for event in missing:
             handle.write(json.dumps(event, separators=(",", ":")).encode() + b"\n")
         handle.flush()
         os.fsync(handle.fileno())

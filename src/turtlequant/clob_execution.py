@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import logging
 import math
 import os
@@ -542,6 +543,24 @@ class ExecutionClient:
         logger.info("Derived CLOB API credentials from private key")
         return client
 
+    def _sign_and_post(self, order_args: Any, order_type: Any) -> Any:
+        """``create_and_post_market_order``, with failures before the post told apart.
+
+        Building the order reads the tick size and market info and signs it;
+        an invalid price or a failed read raises there, before anything is
+        sent, and is raised here as ``_OrderNotSent``. Like the SDK, an order
+        the exchange refuses for a stale version is rebuilt and posted once more.
+        """
+        for attempt in range(2):
+            try:
+                order = self._client.create_market_order(order_args)
+            except Exception as exc:
+                raise _OrderNotSent(str(exc)) from exc
+            raw = self._client.post_order(order, order_type)
+            if attempt or not _version_mismatch(raw):
+                break
+        return raw
+
     def _post_market_order(
         self,
         token_id: str,
@@ -583,17 +602,19 @@ class ExecutionClient:
 
         clob_side = Side.BUY if side == OrderSide.BUY else Side.SELL
         amount = amount_usd if side == OrderSide.BUY else shares
+        order_args = MarketOrderArgs(
+            **{asset_field: token_id},
+            amount=amount,
+            side=clob_side,
+            price=limit_price,
+            order_type=OrderType.FAK,
+        )
         try:
-            raw = self._client.create_and_post_market_order(
-                order_args=MarketOrderArgs(
-                    **{asset_field: token_id},
-                    amount=amount,
-                    side=clob_side,
-                    price=limit_price,
-                    order_type=OrderType.FAK,
-                ),
-                order_type=OrderType.FAK,
-            )
+            raw = self._sign_and_post(order_args, OrderType.FAK)
+        except _OrderNotSent as exc:
+            # Nothing reached the exchange, so nothing can fill: a pre-send
+            # failure, not an ambiguous order that halts entries.
+            return _failed_result(token_id, estimate, book, f"order not sent: {exc}")
         except Exception as exc:
             if getattr(exc, "status_code", None) in _REJECTED_HTTP_STATUSES:
                 return _failed_result(token_id, estimate, book, str(exc), status=REJECTED, sent=True)
@@ -623,6 +644,23 @@ class ExecutionClient:
             raw=raw if isinstance(raw, dict) else {"response": str(raw)},
             sent=True,
         )
+
+
+class _OrderNotSent(RuntimeError):
+    """Building or signing an order failed before anything was posted."""
+
+
+def _version_mismatch(raw: Any) -> bool:
+    """The exchange refused the order as signed for a stale exchange version.
+
+    The same test py_clob_client_v2 applies after posting (its
+    ``ORDER_VERSION_MISMATCH_ERROR``); the SDK then refreshes its version.
+    """
+    error = raw.get("error") if isinstance(raw, dict) else None
+    if not error:
+        return False
+    message = error if isinstance(error, str) else json.dumps(error, separators=(",", ":"))
+    return "order_version_mismatch" in message
 
 
 def _paper_result(
