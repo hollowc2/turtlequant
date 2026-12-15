@@ -20,6 +20,7 @@ from dataclasses import asdict, dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
 
+from turtlequant.history import corrected_history
 from turtlequant.position_manager import StatePersistenceError
 
 DEFAULT_MAX_BROKER_FAILURES = 3
@@ -234,6 +235,21 @@ class RiskControls:
         self._roll_day(now)
         if pnl < 0:
             self.daily_realized_loss -= pnl
+        self.save()
+
+    def rebuild_daily_loss(self, events: list[dict], now: datetime | None = None) -> None:
+        """Recompute today's realised loss from history (corrections applied), and save.
+
+        Used after a receipt repair or a crash recovery, whose corrected exits
+        the running total may not include.
+        """
+        today = (now or datetime.now(UTC)).date().isoformat()
+        self.daily_loss_date = today
+        self.daily_realized_loss = sum(
+            -min(0.0, float(e.get("pnl", 0)))
+            for e in corrected_history(events)
+            if e.get("event") in ("close", "partial_close") and str(e.get("ts", "")).startswith(today)
+        )
         self.save()
 
     def apply_redemption(self, event: dict, equity: float) -> None:

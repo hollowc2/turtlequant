@@ -203,33 +203,6 @@ def _is_synthetic_book_source(source: str) -> bool:
     return source.lower() in {"synthetic", "gamma"}
 
 
-def _effective_close_events(history_events: list[dict]) -> list[dict]:
-    """Return close events with fee-adjusted P&L for legacy zero-P&L rows."""
-    open_queues: dict[str, list[dict]] = {}
-    closes: list[dict] = []
-
-    for event in history_events:
-        market_id = str(event.get("market_id", ""))
-        if event.get("event") == "open":
-            open_queues.setdefault(market_id, []).append(event)
-            continue
-        if event.get("event") != "close":
-            continue
-
-        close_event = dict(event)
-        matching_open = None
-        queue = open_queues.get(market_id)
-        if queue:
-            matching_open = queue.pop(0)
-            close_event["_opened_ts"] = matching_open.get("ts")
-            close_event["_question"] = close_event.get("question") or matching_open.get("question")
-
-        close_event["_effective_pnl"] = effective_close_pnl(matching_open, close_event)
-        closes.append(close_event)
-
-    return closes
-
-
 def halt_category(reason: str) -> str:
     """Bounded label for a free-text entry-gate reason ("" when entries are open)."""
     if not reason:

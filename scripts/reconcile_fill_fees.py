@@ -165,13 +165,7 @@ def apply_repair(state_dir: Path, evidence: dict, since: str, now: datetime | No
             append_history_once(state_dir, event)
         # Daily-loss gates must reflect the corrected realized slices too.
         from turtlequant.risk_controls import RiskControls
-        risk = RiskControls.load(state_dir, manager.marked_equity())
-        today = (now or datetime.now(UTC)).date().isoformat()
-        risk.daily_loss_date = today
-        risk.daily_realized_loss = sum(-min(0.0, float(e.get("pnl", 0)))
-            for e in corrected_history(load_history(state_dir))
-            if e.get("event") in ("close", "partial_close") and e.get("ts", "").startswith(today))
-        risk.save()
+        RiskControls.load(state_dir, manager.marked_equity()).rebuild_daily_loss(load_history(state_dir), now)
         return plan
 
 

@@ -40,7 +40,7 @@ import os
 import signal
 import sys
 import time
-from datetime import UTC, datetime
+from datetime import datetime
 from logging.handlers import RotatingFileHandler
 from pathlib import Path
 
@@ -261,7 +261,7 @@ def main() -> None:
         type=float,
         default=float(os.getenv("CALIBRATION_RMSE", str(DEFAULT_CALIBRATION_RMSE))),
         metavar="FLOAT",
-        help="One-sigma model calibration error deducted before entry",
+        help="One-sigma model calibration error, for the conservative_prob diagnostic only (not an entry gate)",
     )
     parser.add_argument(
         "--max-daily-loss-pct",
@@ -352,8 +352,9 @@ def main() -> None:
         help="Ignore Deribit IV older than this and block entries (0 = no limit)",
     )
     parser.add_argument(
-        "--research-capture", action="store_true",
-        default=os.getenv("RESEARCH_CAPTURE", "false").lower() == "true",
+        "--research-capture",
+        action=argparse.BooleanOptionalAction,
+        default=os.getenv("RESEARCH_CAPTURE", "").lower() in ("1", "true", "yes"),
         help="Asynchronously capture read-only research books and Binance barrier evidence (shadow only)",
     )
     parser.add_argument(
@@ -489,15 +490,8 @@ def main() -> None:
         # Finish a receipt repair or order recovery even if it crashed after
         # committing positions but before projecting history or refreshing
         # the daily gate.
-        from turtlequant.history import corrected_history, load_history
-        today = datetime.now(UTC).date().isoformat()
-        risk_controls.daily_loss_date = today
-        risk_controls.daily_realized_loss = sum(
-            -min(0.0, float(e.get("pnl", 0)))
-            for e in corrected_history(load_history(state_dir))
-            if e.get("event") in ("close", "partial_close") and e.get("ts", "").startswith(today)
-        )
-        risk_controls.save()
+        from turtlequant.history import load_history
+        risk_controls.rebuild_daily_loss(load_history(state_dir))
     discord = DiscordTrades(state_dir, execution_mode)
     notifier = NotificationQueue()
     research = None
