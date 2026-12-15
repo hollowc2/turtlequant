@@ -1096,6 +1096,38 @@ def test_position_under_the_share_minimum_is_held_not_sold(tmp_path, mode, caplo
     assert "order" not in kinds(tmp_path)
 
 
+def test_live_sale_leaving_dust_is_a_full_close(tmp_path):
+    clob = FillingLiveClob(balance=1_000.0, bids=((0.70, 500),), asks=((0.72, 500),))
+    clob.post_order = lambda args, _type: {  # the CLOB sells whole cents of shares
+        "success": True, "status": "matched", "orderID": "o-1",
+        "makingAmount": "99.99", "takingAmount": str(round(99.99 * 0.70, 6)),
+    }
+    trader = live_trader(tmp_path, clob)
+    hold(trader, token_size=99.995)
+
+    trader.reprice_positions()
+
+    assert not trader.positions.has_position("m-1")
+    close = [e for e in events(tmp_path) if e["event"] in ("close", "partial_close")]
+    assert [e["event"] for e in close] == ["close"]
+    assert close[0]["remaining_shares"] == 0.0
+
+
+def test_legacy_dust_is_written_off_and_stops_blocking_entry(tmp_path):
+    trader = make_trader(tmp_path, reentry_cooldown_secs=0)
+    hold(trader, token_size=0.0079, entry_price=0.317)
+
+    trader.reprice_positions()
+
+    assert not trader.positions.has_position("m-1")
+    (close,) = [e for e in events(tmp_path) if e["event"] == "close"]
+    assert close["reason"] == "dust_writeoff"
+    assert close["pnl"] == pytest.approx(-0.317 * 0.0079)
+
+    trader.scan()
+    assert trader.positions.get_position("m-1").token_size > 1
+
+
 def test_in_process_recovery_writes_history_and_counts_the_daily_loss(tmp_path):
     class Broker:
         def get_order(self, order_id):

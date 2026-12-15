@@ -253,6 +253,13 @@ def build_realized_exits(events: list[dict[str, Any]]) -> list[ClosedTrade]:
             price = _opt_float(event.get("yes_price")) or 0.0
             shares = _opt_float(event.get("filled_shares")) or (cost / price if price else 0.0)
             remaining[market] = (event, cost, shares)
+        elif kind == "close" and event.get("reason") == "dust_writeoff":
+            # Cost of the unsellable remainder of the market's last sale: part
+            # of that exit, not a trade of its own.
+            remaining.pop(market, None)
+            last = next((i for i in range(len(exits) - 1, -1, -1) if exits[i].market_id == market), None)
+            if last is not None:
+                exits[last] = replace(exits[last], pnl=exits[last].pnl + (_opt_float(event.get("pnl")) or 0.0))
         elif kind in ("partial_close", "close"):
             opened, cost, shares = remaining.get(market, ({}, 0.0, 0.0))
             partial = kind == "partial_close"

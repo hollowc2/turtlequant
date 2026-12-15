@@ -38,7 +38,7 @@ from typing import Any
 from turtlequant.history import diagnostics_paths, effective_close_pnl, load_history
 from turtlequant.performance_page import parse_ts
 
-NO_BOOK_REASONS = {"resolved"}
+NO_BOOK_REASONS = {"resolved", "dust_writeoff"}
 REAL_BOOK = "clob"
 
 
