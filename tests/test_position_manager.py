@@ -479,3 +479,23 @@ def test_save_if_missing_writes_nothing_in_dry_run(tmp_path):
     PositionManager(positions_file=tmp_path / "positions.json", persist=False).save_if_missing()
 
     assert not (tmp_path / "positions.json").exists()
+
+
+def test_atomic_block_writes_once_and_rolls_back_on_error(tmp_path):
+    path = tmp_path / "positions.json"
+    manager = PositionManager(positions_file=path)
+    manager._save()
+
+    with pytest.raises(RuntimeError):
+        with manager.atomic():
+            manager.current_nav = 1.0
+            manager._save()
+            raise RuntimeError("fail mid-change")
+    assert manager.current_nav == 1000.0  # reloaded from disk
+    assert json.loads(path.read_text())["nav"] == 1000.0
+
+    with manager.atomic():
+        manager.current_nav = 900.0
+        manager._save()
+        assert json.loads(path.read_text())["nav"] == 1000.0  # held until the block ends
+    assert json.loads(path.read_text())["nav"] == 900.0

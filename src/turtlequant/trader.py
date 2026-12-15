@@ -41,7 +41,7 @@ from turtlequant.market_parser import (
 )
 from turtlequant.market_scanner import ActiveMarket, MarketScanner
 from turtlequant.order_intents import OrderIntentLedger
-from turtlequant.order_reconciliation import ReconciliationError, reconcile_intent
+from turtlequant.order_reconciliation import ReconciliationError, project_recovery, reconcile_intent
 from turtlequant.position_manager import (
     ExitDecision,
     Position,
@@ -370,12 +370,20 @@ class Trader:
             if not intent.order_id:
                 continue  # no broker order id: needs an operator (scripts/order_intents.py)
             try:
-                reconcile_intent(intent, self.executor, self.positions)
+                recovered, applied = reconcile_intent(intent, self.executor, self.positions)
             except ReconciliationError as exc:
                 if time.time() - self._reconcile_warned_at.get(intent.id, 0.0) >= 300:
                     logger.warning("[UNRECONCILED] %s", exc)
                     self._reconcile_warned_at[intent.id] = time.time()
                 continue
+            if self.config.persist:
+                project_recovery(self.state_dir, recovered)
+            if applied:
+                # A recovered exit counts toward the daily loss like any other.
+                for event in recovered:
+                    if event["event"] in ("close", "partial_close"):
+                        self.risk.record_realized_pnl(event["pnl"])
+                self.risk.record_equity(self.positions.marked_equity())
             self.intents.reconcile(intent.id)
             self.record(
                 {

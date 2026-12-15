@@ -1,8 +1,12 @@
 from turtlequant.order_intents import OrderIntentLedger
-from turtlequant.order_reconciliation import ReconciliationError, reconcile_outstanding
+from turtlequant.order_reconciliation import ReconciliationError, reconcile_intent, reconcile_outstanding
 from turtlequant.clob_execution import ExecutionClient
+from turtlequant.history import load_history
+from turtlequant.performance_page import build_realized_exits
 from turtlequant.position_manager import PositionManager, make_position
 from datetime import UTC, datetime
+
+import pytest
 
 
 def test_intents_survive_restart_until_explicitly_reconciled(tmp_path):
@@ -51,7 +55,7 @@ def test_recovery_rebuilds_confirmed_buy_from_broker_order(tmp_path):
     )
     positions = PositionManager(positions_file=tmp_path / "positions.json")
 
-    reconcile_outstanding(ledger, ExecutionClient(clob_client=broker), positions)
+    reconcile_outstanding(ledger, ExecutionClient(clob_client=broker), positions, tmp_path)
 
     pos = positions.get_position("market")
     assert pos and (pos.entry_price, pos.size_usd, pos.token_size, pos.fill_confirmed) == (0.45, 9.0, 20.0, True)
@@ -70,9 +74,66 @@ def test_recovery_applies_confirmed_sell_without_estimates(tmp_path):
         [_trade("10", "0.4")],
     )
 
-    reconcile_outstanding(ledger, ExecutionClient(clob_client=broker), positions)
+    reconcile_outstanding(ledger, ExecutionClient(clob_client=broker), positions, tmp_path)
 
     assert positions.get_position("market").token_size == 10
+    assert ledger.outstanding() == []
+
+
+def test_recovered_buy_writes_its_order_and_open_events(tmp_path):
+    ledger = OrderIntentLedger(tmp_path / "intents.sqlite3")
+    intent = ledger.pending("market", "token", "BUY", 10.0, {
+        "question": "Will BTC rise?", "asset": "btc", "strike": 100_000,
+        "expiry_iso": "2026-08-01T00:00:00+00:00", "option_type": "european", "model_prob": 0.7,
+    })
+    ledger.submitted(intent, "order-1", {})
+    broker = _Broker({"status": "matched", "makingAmount": "9", "takingAmount": "20"}, [_trade("20", "0.45")])
+    positions = PositionManager(positions_file=tmp_path / "positions.json")
+
+    reconcile_outstanding(ledger, ExecutionClient(clob_client=broker), positions, tmp_path)
+
+    order, opened = load_history(tmp_path)
+    assert (order["event"], order["side"], order["success"], order["filled_usd"]) == ("order", "BUY", True, 9.0)
+    assert (opened["event"], opened["size_usd"], opened["filled_shares"], opened["yes_price"]) == ("open", 9.0, 20.0, 0.45)
+    assert opened["reason"] == "broker_recovery"
+
+
+def test_recovered_sell_writes_a_partial_close_with_its_pnl(tmp_path):
+    ledger = OrderIntentLedger(tmp_path / "intents.sqlite3")
+    positions = PositionManager(positions_file=tmp_path / "positions.json")
+    positions.open_position(make_position("market", "q", "btc", 100_000, datetime(2026, 8, 1, tzinfo=UTC), "european", "token", 0.5, 10, 0.7, 20))
+    intent = ledger.pending("market", "token", "SELL", 20)
+    ledger.submitted(intent, "order-1", {})
+    broker = _Broker({"status": "matched", "makingAmount": "10", "takingAmount": "4"}, [_trade("10", "0.4")])
+    nav = positions.current_nav
+
+    reconcile_outstanding(ledger, ExecutionClient(clob_client=broker), positions, tmp_path)
+
+    order, sold = load_history(tmp_path)
+    assert (order["event"], order["side"], order["filled_shares"]) == ("order", "SELL", 10.0)
+    assert (sold["event"], sold["filled_shares"], sold["remaining_shares"]) == ("partial_close", 10.0, 10.0)
+    assert sold["pnl"] < 0 and sold["pnl"] == pytest.approx(positions.current_nav - nav)
+    assert [e.pnl for e in build_realized_exits(load_history(tmp_path))] == [sold["pnl"]]
+
+
+def test_recovery_retry_after_a_crash_never_applies_a_sell_twice(tmp_path):
+    ledger = OrderIntentLedger(tmp_path / "intents.sqlite3")
+    positions = PositionManager(positions_file=tmp_path / "positions.json")
+    positions.open_position(make_position("market", "q", "btc", 100_000, datetime(2026, 8, 1, tzinfo=UTC), "european", "token", 0.5, 10, 0.7, 20))
+    intent_id = ledger.pending("market", "token", "SELL", 20)
+    ledger.submitted(intent_id, "order-1", {})
+    broker = _Broker({"status": "matched", "makingAmount": "10", "takingAmount": "4"}, [_trade("10", "0.4")])
+    (intent,) = ledger.outstanding()
+
+    # Crash after the state commit, before history and the journal ack.
+    first, applied = reconcile_intent(intent, ExecutionClient(clob_client=broker), positions)
+    assert applied
+    restarted = PositionManager(positions_file=tmp_path / "positions.json")
+    reconcile_outstanding(ledger, ExecutionClient(clob_client=broker), restarted, tmp_path)
+
+    assert restarted.get_position("market").token_size == 10
+    assert [e["event"] for e in load_history(tmp_path)] == ["order", "partial_close"]
+    assert load_history(tmp_path)[1]["pnl"] == first[1]["pnl"]
     assert ledger.outstanding() == []
 
 
@@ -83,7 +144,7 @@ def test_recovery_blocks_ambiguous_order_without_local_mutation(tmp_path):
     positions = PositionManager(positions_file=tmp_path / "positions.json")
 
     try:
-        reconcile_outstanding(ledger, ExecutionClient(clob_client=_Broker({"status": "live"})), positions)
+        reconcile_outstanding(ledger, ExecutionClient(clob_client=_Broker({"status": "live"})), positions, tmp_path)
     except ReconciliationError:
         pass
     else:
@@ -146,7 +207,7 @@ def test_recovery_fee_uses_market_fee_schedule_over_trade_base_fee(tmp_path):
     )
     positions = PositionManager(positions_file=tmp_path / "positions.json")
 
-    reconcile_outstanding(ledger, ExecutionClient(clob_client=broker), positions)
+    reconcile_outstanding(ledger, ExecutionClient(clob_client=broker), positions, tmp_path)
 
     assert positions.get_position("market").entry_fee_usd == 0.3465  # 20 * 0.07 * 0.45 * 0.55
 
@@ -183,7 +244,7 @@ def test_recovery_rebuilds_a_no_position_on_the_no_token(tmp_path):
     )
     positions = PositionManager(positions_file=tmp_path / "positions.json")
 
-    reconcile_outstanding(ledger, ExecutionClient(clob_client=broker), positions)
+    reconcile_outstanding(ledger, ExecutionClient(clob_client=broker), positions, tmp_path)
 
     pos = positions.get_position("market")
     assert (pos.outcome, pos.token_id, pos.yes_token_id) == ("NO", "no-token", "yes-token")
@@ -232,7 +293,7 @@ def test_recovery_reads_live_trade_records_as_decimal_shares(tmp_path):
 
     positions = PositionManager(positions_file=tmp_path / "positions.json")
 
-    reconcile_outstanding(ledger, ExecutionClient(clob_client=_LiveBroker()), positions)
+    reconcile_outstanding(ledger, ExecutionClient(clob_client=_LiveBroker()), positions, tmp_path)
 
     pos = positions.get_position("701502")
     assert (pos.size_usd, pos.token_size) == (1.89, 6.116505)

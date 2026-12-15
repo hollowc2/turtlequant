@@ -19,6 +19,8 @@ import json
 import logging
 import math
 import os
+from collections.abc import Iterator
+from contextlib import contextmanager
 from dataclasses import asdict, dataclass, field
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -122,6 +124,8 @@ class PositionManager:
     _recently_closed: dict[str, str] = field(default_factory=dict, repr=False)  # market_id -> ISO close time
     redemption_events: dict[str, dict] = field(default_factory=dict, repr=False)
     accounting_events: dict[str, dict] = field(default_factory=dict, repr=False)
+    _in_atomic: bool = field(default=False, init=False, repr=False)
+    _atomic_dirty: bool = field(default=False, init=False, repr=False)
 
     def __post_init__(self) -> None:
         if self.current_nav <= 0:
@@ -468,6 +472,28 @@ class PositionManager:
     # Persistence
     # ------------------------------------------------------------------
 
+    @contextmanager
+    def atomic(self) -> Iterator[None]:
+        """Commit every change made inside the block in one positions-file write.
+
+        If the block raises, the book is reloaded from disk, so a half-applied
+        change is never written later by an unrelated save.
+        """
+        if self._in_atomic:
+            yield
+            return
+        self._in_atomic, self._atomic_dirty = True, False
+        try:
+            yield
+        except BaseException:
+            self._in_atomic = False
+            if self.persist:
+                self._load()
+            raise
+        self._in_atomic = False
+        if self._atomic_dirty:
+            self._save()
+
     def save_if_missing(self) -> None:
         """Write a fresh book at startup, so the NAV is on disk before the first fill.
 
@@ -553,6 +579,9 @@ class PositionManager:
 
     def _save(self) -> None:
         if not self.persist:
+            return
+        if self._in_atomic:
+            self._atomic_dirty = True
             return
         now = datetime.now(UTC)
         self._recently_closed = {

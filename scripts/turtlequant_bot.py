@@ -459,14 +459,37 @@ def main() -> None:
         persist=persist,
     )
     pos_mgr.save_if_missing()  # a no-op in dry-run, which never writes state
+    executor = ExecutionClient.from_env(
+        mode=execution_mode, allow_live=args.i_accept_live_risk
+    )
+    set_corpus_file(state_dir / "unclassified_markets.jsonl" if persist else None)
+
+    # Recover broker orders first: their fills join the accounting outbox, so
+    # the projection and daily-loss rebuild below include them.
+    intent_ledger = (
+        OrderIntentLedger(state_dir / "turtlequant-order-intents.sqlite3")
+        if execution_mode == "live"
+        else None
+    )
+    if intent_ledger is not None and intent_ledger.outstanding():
+        try:
+            reconcile_outstanding(intent_ledger, executor, pos_mgr, state_dir)
+        except ReconciliationError as exc:
+            logger.error(
+                "Live trading blocked: unresolved order intent: %s. Check the order at the "
+                "broker, then resolve it with scripts/order_intents.py.",
+                exc,
+            )
+            sys.exit(1)
     if persist:
         from turtlequant.history import append_history_once
         for event in pos_mgr.accounting_events.values():
             append_history_once(state_dir, event)
     risk_controls = RiskControls.load(state_dir, pos_mgr.current_nav, persist=persist)
     if persist and pos_mgr.accounting_events:
-        # Finish a receipt repair even if the operator crashed after committing
-        # positions but before projecting history or refreshing the daily gate.
+        # Finish a receipt repair or order recovery even if it crashed after
+        # committing positions but before projecting history or refreshing
+        # the daily gate.
         from turtlequant.history import corrected_history, load_history
         today = datetime.now(UTC).date().isoformat()
         risk_controls.daily_loss_date = today
@@ -476,26 +499,6 @@ def main() -> None:
             if e.get("event") in ("close", "partial_close") and e.get("ts", "").startswith(today)
         )
         risk_controls.save()
-    executor = ExecutionClient.from_env(
-        mode=execution_mode, allow_live=args.i_accept_live_risk
-    )
-    set_corpus_file(state_dir / "unclassified_markets.jsonl" if persist else None)
-
-    intent_ledger = (
-        OrderIntentLedger(state_dir / "turtlequant-order-intents.sqlite3")
-        if execution_mode == "live"
-        else None
-    )
-    if intent_ledger is not None and intent_ledger.outstanding():
-        try:
-            reconcile_outstanding(intent_ledger, executor, pos_mgr)
-        except ReconciliationError as exc:
-            logger.error(
-                "Live trading blocked: unresolved order intent: %s. Check the order at the "
-                "broker, then resolve it with scripts/order_intents.py.",
-                exc,
-            )
-            sys.exit(1)
     discord = DiscordTrades(state_dir, execution_mode)
     notifier = NotificationQueue()
     research = None
