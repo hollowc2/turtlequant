@@ -143,7 +143,7 @@ def collect_evidence(state_dir: Path, since: str) -> dict:
             "cash_base": chain.call(PUSD, "balanceOf(address)", ("address",), (chain.wallet,), block=block)}
 
 
-def apply_repair(state_dir: Path, evidence: dict, since: str) -> dict:
+def apply_repair(state_dir: Path, evidence: dict, since: str, now: datetime | None = None) -> dict:
     with StateLock(state_dir):
         manager = PositionManager(positions_file=state_dir / "turtlequant-positions.json")
         for event in manager.accounting_events.values():
@@ -166,7 +166,7 @@ def apply_repair(state_dir: Path, evidence: dict, since: str) -> dict:
         # Daily-loss gates must reflect the corrected realized slices too.
         from turtlequant.risk_controls import RiskControls
         risk = RiskControls.load(state_dir, manager.marked_equity())
-        today = datetime.now(UTC).date().isoformat()
+        today = (now or datetime.now(UTC)).date().isoformat()
         risk.daily_loss_date = today
         risk.daily_realized_loss = sum(-min(0.0, float(e.get("pnl", 0)))
             for e in corrected_history(load_history(state_dir))

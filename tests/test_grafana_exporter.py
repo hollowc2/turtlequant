@@ -410,6 +410,29 @@ def test_exporter_projects_partial_fee_correction_once(tmp_path, final_before_co
     assert _sample_value(families["turtlequant_avg_pnl_per_trade_usd"]) == -1
 
 
+def test_exporter_corrects_a_final_close_after_partial_closes(tmp_path):
+    import json
+
+    from turtlequant.history import load_history
+    from turtlequant.performance_page import build_closed_trades
+
+    events = [
+        {"event": "open", "market_id": "m", "yes_price": 0.5, "size_usd": 10, "ts": "2026-12-01T00:00:00+00:00"},
+        {"event": "partial_close", "market_id": "m", "pnl": 1.0, "ts": "2026-12-01T01:00:00+00:00"},
+        {"event": "close", "market_id": "m", "pnl": 2.0, "ts": "2026-12-01T02:00:00+00:00"},
+        # Corrects the final close's own P&L (2.0), not the round trip's (3.0).
+        {"event": "pnl_adjustment", "event_id": "fill-fee:o", "market_id": "m", "target_ts": "2026-12-01T02:00:00+00:00",
+         "original_pnl_usd": 2.0, "corrected_pnl_usd": 2.5, "pnl_delta_usd": 0.5},
+    ]
+    (tmp_path / "turtlequant-history.jsonl").write_text("".join(json.dumps(e) + "\n" for e in events))
+
+    families = _families(TurtleQuantCollector(str(tmp_path)))
+
+    expected = [t.pnl for t in build_closed_trades(load_history(tmp_path))]
+    assert expected == [pytest.approx(3.5)]
+    assert _sample_value(families["turtlequant_closed_position_pnl_usd"], idx="0") == pytest.approx(3.5)
+
+
 def test_asset_delta_gauge_reads_the_risk_file(tmp_path):
     (tmp_path / "turtlequant-risk.json").write_text(
         '{"high_water":1000,"asset_risk":{"btc":{"gross_usd":120.0,"delta_usd":-85.5}}}'

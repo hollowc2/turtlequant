@@ -1084,3 +1084,32 @@ def test_position_under_the_share_minimum_is_held_not_sold(tmp_path, mode, caplo
     assert trader.risk.consecutive_failures == 0
     assert caplog.text.count("[EXIT_BELOW_MIN]") == 1
     assert "order" not in kinds(tmp_path)
+
+
+def test_in_process_recovery_writes_history_and_counts_the_daily_loss(tmp_path):
+    class Broker:
+        def get_order(self, order_id):
+            assert order_id == "order-1"
+            return {"status": "matched", "makingAmount": "10", "takingAmount": "4"}
+
+        def get_trades(self, _params):
+            return [{"taker_order_id": "order-1", "status": "CONFIRMED", "trader_side": "TAKER",
+                     "size": "10", "price": "0.4", "fee_rate_bps": "700"}]
+
+    ledger = OrderIntentLedger(tmp_path / "intents.sqlite3")
+    trader = make_trader(
+        tmp_path, mode="live", intents=ledger,
+        executor=ExecutionClient(mode="live", allow_live=True, clob_client=Broker()),
+    )
+    trader.positions.open_position(make_position(
+        "m-1", "q", "btc", 100_000, datetime.now(UTC) + timedelta(days=10), "european", "yes-1", 0.5, 10.0, 0.7, 20.0,
+    ))
+    intent = ledger.pending("m-1", "yes-1", "SELL", 20.0)
+    ledger.submitted(intent, "order-1", {})
+
+    trader.reconcile_in_process()
+
+    assert kinds(tmp_path) == ["order", "partial_close", "intent_reconciled"]
+    loss = -events(tmp_path)[1]["pnl"]
+    assert loss > 0 and trader.risk.daily_realized_loss == pytest.approx(loss)
+    assert ledger.outstanding() == []

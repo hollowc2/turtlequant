@@ -464,6 +464,17 @@ def outstanding_intents(path: Path) -> int | None:
     return int(row[0])
 
 
+def _round_trip_pnl(close: dict) -> float:
+    """A close's round-trip P&L: its own P&L plus any earlier partial closes.
+
+    Without partials, a legacy zero-P&L close is fee-adjusted against its open,
+    exactly as the performance page's build_closed_trades does.
+    """
+    if close["_earlier_pnl"] is None:
+        return effective_close_pnl(close["_open_event"], {**close, "pnl": close["_close_pnl"]})
+    return close["_earlier_pnl"] + close["_close_pnl"]
+
+
 class HistoryStats:
     """Running aggregates over history and diagnostics events.
 
@@ -592,12 +603,12 @@ class HistoryStats:
             close_event["_question"] = close_event.get("question") or matching_open.get("question")
         # A round trip's P&L includes its earlier partial closes, as on the
         # performance page; otherwise win rate and drawdown miss that money.
-        earlier = self._partial_pnl.pop(str(event.get("market_id", "")), None)
-        close_event["_effective_pnl"] = (
-            effective_close_pnl(matching_open, close_event)
-            if earlier is None
-            else earlier + _safe_float(event.get("pnl"))
-        )
+        # The close's own P&L and its parts are kept so a later correction of
+        # that close can be matched and the round trip rebuilt.
+        close_event["_close_pnl"] = _safe_float(event.get("pnl"))
+        close_event["_earlier_pnl"] = self._partial_pnl.pop(str(event.get("market_id", "")), None)
+        close_event["_open_event"] = matching_open
+        close_event["_effective_pnl"] = _round_trip_pnl(close_event)
         self.effective_close.append(close_event)
 
     def _add_pnl_adjustment(self, event: dict) -> None:
@@ -632,15 +643,20 @@ class HistoryStats:
             self.realized_pnl += delta
             self._pnl_adjustments.add(key)
             return
+        # Match the final close's own P&L, as history.corrected_history does,
+        # not the round trip's: that also holds its earlier partial closes.
+        target_ts = event.get("target_ts")
         matches = [
             close for close in self.effective_close
             if str(close.get("market_id", "")) == market_id
-            and math.isclose(close["_effective_pnl"], original, abs_tol=1e-9)
+            and (not target_ts or close.get("ts") == target_ts)
+            and math.isclose(close["_close_pnl"], original, abs_tol=1e-9)
         ]
         if len(matches) != 1:
             log.warning("skipping pnl_adjustment %s: %d closed trades match", key, len(matches))
             return
-        matches[0]["_effective_pnl"] = corrected
+        matches[0]["_close_pnl"] = corrected
+        matches[0]["_effective_pnl"] = _round_trip_pnl(matches[0])
         self._pnl_adjustments.add(key)
         self.realized_pnl += corrected - original
 

@@ -113,6 +113,8 @@ class OrderBook:
     # The exchange's smallest order, in shares (0 = unknown). Polymarket's
     # crypto price markets report 5.
     min_order_size: float = 0.0
+    # Price tick as the CLOB reports it ("0.01", "0.001"; "" = unknown).
+    tick_size: str = ""
 
     @property
     def best_bid(self) -> float:
@@ -220,12 +222,33 @@ class ExecutionResult:
         }
 
 
-def estimate_buy_fill(book: OrderBook, amount_usd: float) -> FillEstimate:
+def order_limit(price: float, tick_size: str) -> float:
+    """The worst price a market order actually carries once the SDK signs it.
+
+    py_clob_client_v2 rounds a market order's price down to its tick's
+    decimals, on both sides. Simulated fills use the same rounded limit so
+    paper and shadow stop where a live fill-and-kill order would.
+    """
+    try:
+        from py_clob_client_v2.order_builder.builder import ROUNDING_CONFIG
+        from py_clob_client_v2.order_builder.helpers import round_down
+    except ImportError:
+        return price
+    config = ROUNDING_CONFIG.get(tick_size)
+    return round_down(price, config.price) if config is not None else price
+
+
+def estimate_buy_fill(book: OrderBook, amount_usd: float, limit_price: float | None = None) -> FillEstimate:
+    """Walk the asks for ``amount_usd``, taking no level above ``limit_price``."""
     remaining = max(0.0, amount_usd)
     filled_usd = 0.0
     shares = 0.0
     levels_used = 0
-    for level in sorted((lvl for lvl in book.asks if lvl.price > 0 and lvl.size > 0), key=lambda lvl: lvl.price):
+    asks = (
+        lvl for lvl in book.asks
+        if lvl.price > 0 and lvl.size > 0 and (limit_price is None or lvl.price <= limit_price + 1e-12)
+    )
+    for level in sorted(asks, key=lambda lvl: lvl.price):
         if remaining <= 1e-9:
             break
         level_capacity_usd = level.price * level.size
@@ -246,12 +269,17 @@ def estimate_buy_fill(book: OrderBook, amount_usd: float) -> FillEstimate:
     )
 
 
-def estimate_sell_fill(book: OrderBook, shares: float) -> FillEstimate:
+def estimate_sell_fill(book: OrderBook, shares: float, limit_price: float | None = None) -> FillEstimate:
+    """Walk the bids for ``shares``, taking no level below ``limit_price``."""
     remaining = max(0.0, shares)
     filled_usd = 0.0
     filled_shares = 0.0
     levels_used = 0
-    for level in sorted((lvl for lvl in book.bids if lvl.price > 0 and lvl.size > 0), key=lambda lvl: lvl.price, reverse=True):
+    bids = (
+        lvl for lvl in book.bids
+        if lvl.price > 0 and lvl.size > 0 and (limit_price is None or lvl.price >= limit_price - 1e-12)
+    )
+    for level in sorted(bids, key=lambda lvl: lvl.price, reverse=True):
         if remaining <= 1e-9:
             break
         take_shares = min(remaining, level.size)
@@ -440,7 +468,9 @@ class ExecutionClient:
         self, token_id: str, amount_usd: float, book: OrderBook, *,
         max_price: float | None = None, fee: FeeSchedule | None = None, condition_id: str = "",
     ) -> ExecutionResult:
-        estimate = estimate_buy_fill(book, amount_usd)
+        # Every mode fills only up to the limit the live order carries.
+        limit = None if max_price is None else order_limit(max_price, book.tick_size)
+        estimate = estimate_buy_fill(book, amount_usd, limit)
         if self.mode != "live":
             if book.source != "clob":
                 return _failed_result(token_id, estimate, book, _NO_REAL_BOOK)
@@ -454,14 +484,17 @@ class ExecutionClient:
         self, token_id: str, shares: float, book: OrderBook, *,
         min_price: float | None = None, fee: FeeSchedule | None = None, condition_id: str = "",
     ) -> ExecutionResult:
-        estimate = estimate_sell_fill(book, shares)
+        # Without a floor, live sells at no worse than the sweep's average
+        # price; every mode fills only up to that limit.
+        limit = min_price or estimate_sell_fill(book, shares).avg_price
+        estimate = estimate_sell_fill(book, shares, order_limit(limit, book.tick_size) if limit > 0 else None)
         if self.mode != "live":
             if book.source != "clob":
                 return _failed_result(token_id, estimate, book, _NO_REAL_BOOK)
             return _paper_result(token_id, estimate, "shadow" if self.mode == "shadow" else "paper", book, fee)
         return self._post_market_order(
             token_id, OrderSide.SELL, amount_usd=0.0, shares=shares,
-            estimate=estimate, book=book, limit_price=min_price or estimate.avg_price,
+            estimate=estimate, book=book, limit_price=limit,
             condition_id=condition_id, fee=fee,
         )
 
@@ -642,7 +675,10 @@ def _parse_clob_book(token_id: str, raw: Any) -> OrderBook:
         min_order_size = 0.0
     if not math.isfinite(min_order_size) or min_order_size < 0:
         min_order_size = 0.0
-    return OrderBook(token_id=token_id, bids=bids, asks=asks, source="clob", min_order_size=min_order_size)
+    tick_size = str(_dict_get(raw, "tick_size", "") or "")
+    return OrderBook(
+        token_id=token_id, bids=bids, asks=asks, source="clob", min_order_size=min_order_size, tick_size=tick_size
+    )
 
 
 def _parse_levels(raw_levels: Any, *, reverse: bool) -> list[BookLevel]:

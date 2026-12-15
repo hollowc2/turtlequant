@@ -3,6 +3,7 @@
 import importlib.util
 import json
 from copy import deepcopy
+from datetime import UTC, datetime
 from pathlib import Path
 
 import pytest
@@ -32,9 +33,11 @@ def test_receipt_backed_plan_explains_entire_cash_difference(evidence):
 
 
 def test_apply_repair_is_idempotent_and_survives_bot_state_saves(evidence, tmp_path):
+    # The day of the last corrected partial exit, whose loss the daily gate must hold.
+    repaired_on = datetime(2026, 12, 6, 18, tzinfo=UTC)
     (tmp_path / "turtlequant-positions.json").write_text(json.dumps(evidence["state"]))
     (tmp_path / "turtlequant-history.jsonl").write_text("".join(json.dumps(e) + "\n" for e in evidence["events"]))
-    first = repair.apply_repair(tmp_path, evidence["evidence"], "2026-12-02")
+    first = repair.apply_repair(tmp_path, evidence["evidence"], "2026-12-02", now=repaired_on)
     events = load_history(tmp_path)
     exits = build_realized_exits(events)
     assert len(exits) == 4 and sum(e.pnl > 0 for e in exits) == 2
@@ -46,7 +49,7 @@ def test_apply_repair_is_idempotent_and_survives_bot_state_saves(evidence, tmp_p
     marks = sum(p.mark_price * p.tokens for p in open_positions_from_state(after))
     assert manager.marked_equity() == pytest.approx(first["wallet_cash"] + marks)
     assert manager.marked_equity() == pytest.approx(manager.current_nav + sum(p.unrealized_pnl for p in open_positions_from_state(after)))
-    second = repair.apply_repair(tmp_path, evidence["evidence"], "2026-12-02")
+    second = repair.apply_repair(tmp_path, evidence["evidence"], "2026-12-02", now=repaired_on)
     assert second["events"] == [] and second["nav_delta"] == 0
     assert len(load_history(tmp_path)) == len(events)
     assert json.loads((tmp_path / "turtlequant-risk.json").read_text())["daily_realized_loss"] == pytest.approx(0.2466189035654669)
