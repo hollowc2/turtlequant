@@ -49,6 +49,7 @@ from turtlequant.order_reconciliation import (
     reconcile_intent,
 )
 from turtlequant.position_manager import (
+    DUST_SHARES,
     ExitDecision,
     Position,
     PositionManager,
@@ -541,6 +542,8 @@ class Trader:
                 logger.info("[REPRICE] %s K=%.0f exp=%s", pos.asset.upper(), pos.strike, pos.expiry_iso[:10])
                 if pos.status == "pending_redemption" or datetime.now(UTC) >= pos.expiry:
                     self.settle(pos)
+                elif 0 < pos.token_size < DUST_SHARES:
+                    self.write_off_dust(pos)
                 # Barrier markets resolve the moment the barrier trades, weeks
                 # before expiry; their CLOB book then 404s. Settle on Gamma's
                 # resolution rather than marking a dead market until expiry.
@@ -766,8 +769,10 @@ class Trader:
                 filled_shares=result.filled_shares,
                 exit_fee_usd=result.fee_usd,
             )
+            # A sale leaving only unsellable dust closes the position too.
+            remaining = self.positions.get_position(pos.market_id)
             exit_event = {
-                "event": "close" if result.complete else "partial_close",
+                "event": "partial_close" if remaining is not None else "close",
                 "market_id": pos.market_id,
                 "asset": pos.asset,
                 "strike": pos.strike,
@@ -781,7 +786,7 @@ class Trader:
                 "entry_edge": decision.entry_edge,
                 "hours_to_expiry": decision.hours_to_expiry,
                 "filled_shares": result.filled_shares,
-                "remaining_shares": max(0.0, shares - result.filled_shares),
+                "remaining_shares": remaining.token_size if remaining is not None else 0.0,
                 "complete": result.complete,
                 "pnl": pnl,
                 "book_source": book.source,
@@ -793,9 +798,40 @@ class Trader:
         self.risk.record_realized_pnl(pnl)
         self.risk.record_success(self.positions.marked_equity())
         self.record(exit_event)
-        if closed and closed.fill_confirmed and result.complete:
+        if closed and closed.fill_confirmed and remaining is None:
             self.notify_exit(closed, filled_price, pnl, reason)
         return result
+
+    def write_off_dust(self, pos: Position) -> None:
+        """Close a remainder too small to ever sell, so it stops blocking re-entry.
+
+        Its cost is realised as a loss; the shares stay in the wallet and are
+        ignored. Only state from before close_position wrote dust off needs this.
+        """
+        if self.config.dry_run or self.market_has_open_intent(pos.market_id):
+            return
+        shares = pos.token_size
+        closed, pnl = self.positions.close_position(pos.market_id, exit_price=0.0, reason="dust_writeoff", exit_fee_usd=0.0)
+        if closed is None:
+            return
+        self.risk.record_realized_pnl(pnl)
+        self.risk.record_equity(self.positions.marked_equity())
+        self.record(
+            {
+                "event": "close",
+                "market_id": pos.market_id,
+                "asset": pos.asset,
+                "strike": pos.strike,
+                "outcome": pos.outcome,
+                "reason": "dust_writeoff",
+                "yes_price": 0.0,
+                "filled_shares": shares,
+                "remaining_shares": 0.0,
+                "complete": True,
+                "pnl": pnl,
+                "ts": _now_iso(),
+            }
+        )
 
     # ------------------------------------------------------------------
     # Scan pass

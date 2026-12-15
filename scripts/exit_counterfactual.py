@@ -24,7 +24,7 @@ from turtlequant.clob_execution import DEFAULT_CRYPTO_FEE
 from turtlequant.history import load_history
 from turtlequant.market_scanner import MarketScanner
 
-NOT_EXITS = {"resolved", "broker_recovery"}
+NOT_EXITS = {"resolved", "broker_recovery", "dust_writeoff"}
 
 # (market_id, token_id, outcome) -> payout of that token, or None if unresolved
 Resolver = Callable[[str, str, str], float | None]

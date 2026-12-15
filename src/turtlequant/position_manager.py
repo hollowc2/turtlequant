@@ -36,6 +36,10 @@ DEFAULT_MAX_TOTAL_EXPOSURE_PCT = 0.40
 DEFAULT_KELLY_FRACTION = 0.25
 # Fully closed markets are remembered this long for the re-entry cooldown.
 _RECENTLY_CLOSED_RETENTION = timedelta(days=1)
+# CLOB order sizes have two decimals, so a sale rounds its shares down to the
+# cent. A remainder smaller than that can never be sold; left open, it would
+# keep the market "held" and block re-entry until resolution.
+DUST_SHARES = 0.01
 
 # Default state directory (overridden by --state-dir CLI arg or env)
 DEFAULT_STATE_DIR = Path("state/turtlequant")
@@ -298,7 +302,9 @@ class PositionManager:
 
         P&L is ``(exit_price - entry_price) * shares``, less the closed shares'
         share of the entry fee and the exit fee. A partial close keeps the
-        remainder open with its cost and entry fee reduced pro rata.
+        remainder open with its cost and entry fee reduced pro rata, unless the
+        remainder is below ``DUST_SHARES``: that is written off at zero and the
+        position closes.
         """
         pos = self._positions.get(market_id)
         pnl = 0.0
@@ -307,14 +313,15 @@ class PositionManager:
             closed_tokens = min(tokens, filled_shares) if filled_shares is not None and filled_shares > 0 else tokens
             if closed_tokens <= 0:
                 return pos, 0.0
-            gross_pnl = (exit_price - pos.entry_price) * closed_tokens
-            close_ratio = closed_tokens / tokens if tokens > 0 else 1.0
+            dust = tokens - closed_tokens if tokens - closed_tokens < DUST_SHARES else 0.0
+            gross_pnl = (exit_price - pos.entry_price) * closed_tokens - pos.entry_price * dust
+            close_ratio = (closed_tokens + dust) / tokens if tokens > 0 else 1.0
             entry_fee = (
                 pos.entry_fee_usd * close_ratio
                 if pos.entry_fee_usd is not None
                 # ponytail: legacy state lacks fee metadata; use the current
                 # crypto schedule until those positions have closed.
-                else DEFAULT_CRYPTO_FEE.fee(closed_tokens, pos.entry_price)
+                else DEFAULT_CRYPTO_FEE.fee(closed_tokens + dust, pos.entry_price)
             )
             exit_fee = (
                 exit_fee_usd
@@ -326,7 +333,7 @@ class PositionManager:
             pnl = gross_pnl - entry_fee - exit_fee
             self.current_nav += pnl
             self.total_pnl += pnl
-            if closed_tokens >= tokens - 1e-6:
+            if dust or closed_tokens >= tokens:
                 self._positions.pop(market_id, None)
                 self._recently_closed[market_id] = datetime.now(UTC).isoformat()
             else:
@@ -341,13 +348,14 @@ class PositionManager:
                 pos.last_yes_price = exit_price
                 pos.last_yes_price_at = datetime.now(UTC).isoformat()
             logger.info(
-                "Closing position: %s %s K=%.0f — reason=%s exit=%.4f shares=%.4f gross=%+.4f fees=%.4f pnl=%+.4f nav=%.2f",
+                "Closing position: %s %s K=%.0f — reason=%s exit=%.4f shares=%.4f dust=%.6f gross=%+.4f fees=%.4f pnl=%+.4f nav=%.2f",
                 pos.asset.upper(),
                 pos.option_type,
                 pos.strike,
                 reason,
                 exit_price,
                 closed_tokens,
+                dust,
                 gross_pnl,
                 entry_fee + exit_fee,
                 pnl,

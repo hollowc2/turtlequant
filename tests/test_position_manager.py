@@ -517,3 +517,23 @@ def test_quotes_are_saved_by_flush_but_identity_changes_at_once(tmp_path):
 
     mgr.record_market_data("m-q", condition_id="0xnew")
     assert json.loads(path.read_text())["positions"][0]["condition_id"] == "0xnew"
+
+
+def test_sale_leaving_unsellable_dust_closes_the_position(tmp_path):
+    # Live sells round shares down to the cent: 8.918919 held, 8.91 sold.
+    manager = PositionManager(starting_nav=1000.0, positions_file=tmp_path / "positions.json")
+    manager.open_position(
+        make_position(
+            market_id="m1", question="q", asset="btc", strike=37_500.0,
+            expiry=datetime.now(UTC) + timedelta(days=5), option_type="barrier_down",
+            yes_token_id="yes", yes_price=0.185, size_usd=1.65, model_prob=0.24, token_size=8.918919,
+        )
+    )
+    manager.confirm_fill("m1", 0.185, fee_usd=0.01)
+
+    _, pnl = manager.close_position("m1", exit_price=0.22, filled_shares=8.91, exit_fee_usd=0.015)
+
+    # The 0.008919 left over is written off at zero along with its entry fee.
+    assert pnl == pytest.approx((0.22 - 0.185) * 8.91 - 0.185 * 0.008919 - 0.01 - 0.015)
+    assert not manager.has_position("m1")
+    assert manager.closed_within("m1", 3600)

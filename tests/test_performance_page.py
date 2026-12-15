@@ -104,6 +104,18 @@ def test_realized_exits_include_partial_losses_on_their_actual_day():
     assert build_closed_trades(events)[0].pnl == -4
 
 
+def test_dust_writeoff_is_part_of_the_last_exit_not_a_trade():
+    events = [
+        _open("m-1", "2026-05-01T00:00:00+00:00", price=0.5, size=50),
+        {**_close("m-1", "2026-05-02T00:00:00+00:00", 4),
+         "event": "partial_close", "filled_shares": 99.99, "remaining_shares": 0.01},
+        {**_close("m-1", "2026-05-03T00:00:00+00:00", -0.005), "reason": "dust_writeoff", "filled_shares": 0.01},
+    ]
+    exits = build_realized_exits(events)
+    assert len(exits) == 1 and exits[0].pnl == pytest.approx(3.995)
+    assert build_closed_trades(events)[0].pnl == pytest.approx(3.995)
+
+
 def test_partial_exit_correction_applies_once_to_both_reporting_views():
     events = [
         _open("m-1", "2026-05-01T00:00:00+00:00", price=0.5, size=50),
