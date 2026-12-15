@@ -396,7 +396,10 @@ class AmbiguousLiveClob(FakeClob):
         super().__init__()
         self.orders_posted = 0
 
-    def create_and_post_market_order(self, **_kwargs):
+    def create_market_order(self, order_args):
+        return order_args
+
+    def post_order(self, _order, _order_type):
         self.orders_posted += 1
         raise TimeoutError("read timed out")
 
@@ -430,7 +433,10 @@ class RejectingLiveClob(FakeClob):
         super().__init__()
         self.orders_posted = 0
 
-    def create_and_post_market_order(self, **_kwargs):
+    def create_market_order(self, order_args):
+        return order_args
+
+    def post_order(self, _order, _order_type):
         self.orders_posted += 1
         exc = RuntimeError(
             "PolyApiException[status_code=400, error_message={'error': 'invalid POLY_1271 signature: "
@@ -897,7 +903,10 @@ class FillingLiveClob(FakeClob):
             raise ConnectionError("balance endpoint down")
         return {"balance": str(int(self.balance * 1_000_000)), "allowances": {}}
 
-    def create_and_post_market_order(self, *, order_args, **_kwargs):
+    def create_market_order(self, order_args):
+        return order_args
+
+    def post_order(self, order_args, _order_type):
         self.amounts.append(order_args.amount)
         shares = order_args.amount / self.asks[0][0]
         return {
@@ -1113,3 +1122,23 @@ def test_in_process_recovery_writes_history_and_counts_the_daily_loss(tmp_path):
     loss = -events(tmp_path)[1]["pnl"]
     assert loss > 0 and trader.risk.daily_realized_loss == pytest.approx(loss)
     assert ledger.outstanding() == []
+
+
+def test_live_exit_that_fails_to_build_neither_halts_entries_nor_trips_the_breaker(tmp_path):
+    class UnbuildableLiveClob(FakeClob):
+        def create_market_order(self, _order_args):
+            raise ValueError("invalid price (0.995), min: 0.01 - max: 0.99")
+
+    ledger = OrderIntentLedger(tmp_path / "intents.sqlite3")
+    clob = UnbuildableLiveClob(bids=((0.70, 500),), asks=((0.72, 500),))
+    trader = make_trader(
+        tmp_path, mode="live", intents=ledger, clob=clob,
+        executor=ExecutionClient(mode="live", allow_live=True, clob_client=clob),
+    )
+    hold(trader)
+
+    trader.reprice_positions()
+
+    assert ledger.outstanding() == []
+    assert trader.positions.has_position("m-1")
+    assert trader.risk.consecutive_failures == 0
