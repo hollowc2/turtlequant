@@ -1,0 +1,25 @@
+# Independent deployment: never restarts trading services.
+name: turtlequant-notifications
+services:
+  discord-logs:
+    image: ${TURTLEQUANT_LOG_IMAGE:-turtlequant:accounting-20261206}
+    container_name: turtlequant-discord-logs
+    user: "1001:1001"
+    init: true
+    restart: unless-stopped
+    command: ["python", "-u", "/forwarder/discord_logs.py"]
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    mem_limit: 128m
+    cpus: 0.25
+    volumes:
+      - ./scripts/discord_logs.py:/forwarder/discord_logs.py:ro
+      - /opt/turtlequant/state:/logs:ro
+      - ./notification-state:/state
+      - ./notification-secrets/discord-msg-webhook:/run/secrets/discord-msg-webhook:ro
+    logging:
+      driver: json-file
+      options:
+        max-size: 5m
+        max-file: "2"

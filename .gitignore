@@ -13,3 +13,7 @@ checkpoints/
 # helios-only runtime dirs: frozen release bundles and gluetun's endpoint cache
 /releases/
 /vpn-state/
+/notification-state/
+/notification-secrets/
+# Claude Code agent worktrees
+/.claude/worktrees/
