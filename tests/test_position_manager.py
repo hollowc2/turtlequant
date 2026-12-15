@@ -499,3 +499,21 @@ def test_atomic_block_writes_once_and_rolls_back_on_error(tmp_path):
         manager._save()
         assert json.loads(path.read_text())["nav"] == 1000.0  # held until the block ends
     assert json.loads(path.read_text())["nav"] == 900.0
+
+
+def test_quotes_are_saved_by_flush_but_identity_changes_at_once(tmp_path):
+    path = tmp_path / "positions.json"
+    mgr = PositionManager(positions_file=path)
+    mgr.open_position(make_position(
+        market_id="m-q", question="Question", asset="btc", strike=100_000,
+        expiry=datetime.now(UTC) + timedelta(days=1), option_type="european",
+        yes_token_id="token", yes_price=0.5, size_usd=50, model_prob=0.6,
+    ))
+
+    assert mgr.record_market_data("m-q", bid=0.41, ask=0.43)
+    assert json.loads(path.read_text())["positions"][0]["last_bid"] == 0.0  # not yet written
+    mgr.flush()
+    assert json.loads(path.read_text())["positions"][0]["last_bid"] == 0.41
+
+    mgr.record_market_data("m-q", condition_id="0xnew")
+    assert json.loads(path.read_text())["positions"][0]["condition_id"] == "0xnew"

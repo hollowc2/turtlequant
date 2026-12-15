@@ -309,3 +309,19 @@ def test_one_sided_quotes_are_rejected_not_mirrored():
     market = scanner._parse_raw(no_bid)
     assert market.bid == 0.0  # never copied from the ask
     assert market.spread == 1.0
+
+
+def test_a_reprice_reads_each_market_from_gamma_once():
+    class CountingSession(_ResolvedSession):
+        calls = 0
+
+        def get(self, *args, **kwargs):
+            CountingSession.calls += 1
+            return super().get(*args, **kwargs)
+
+    payload = {"id": "m", "closed": False, "bestBid": "0.4", "bestAsk": "0.42"}
+    scanner = MarketScanner(session=CountingSession(payload))
+
+    assert scanner.fetch_resolution("m", "yes-token") is None
+    assert scanner.fetch_market_quote("m") == (0.4, 0.42)
+    assert CountingSession.calls == 1

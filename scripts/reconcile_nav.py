@@ -25,7 +25,7 @@ def _clob_balance_usd() -> tuple[float, float]:
 
     from turtlequant.clob_execution import _polymarket_env
 
-    private_key, api_key, api_secret, api_passphrase, signature_type, funder = _polymarket_env()
+    private_key, api_key, api_secret, api_passphrase, signature_type, funder = _polymarket_env(legacy_aliases=True)
     if not private_key:
         raise RuntimeError("POLYMARKET_PRIVATE_KEY or PRIVATE_KEY required")
 

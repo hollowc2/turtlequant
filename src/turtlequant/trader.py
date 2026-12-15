@@ -12,6 +12,7 @@ changes and history events.
 
 from __future__ import annotations
 
+import hashlib
 import logging
 import time
 from collections.abc import Callable, Iterable
@@ -79,6 +80,10 @@ MIN_ORDER_ROUND_UP_FRACTION = 0.5
 # Buy this much over the share minimum, so the position is still sellable
 # after fees and tick rounding.
 MIN_ORDER_SHARE_BUFFER = 1.05
+# A market's description (its resolution rules) is over half of a market_marks
+# snapshot and rarely changes. Persisted snapshots carry it at most this often
+# per market (and whenever it changes); every row keeps its SHA-256.
+MARKS_DESCRIPTION_INTERVAL_SECS = 24 * 3600
 
 
 @dataclass(frozen=True)
@@ -304,6 +309,8 @@ class Trader:
         self.asset_risk: dict[str, dict[str, float]] = {}
         self._marks: list[dict[str, object]] | None = None  # rows while a snapshot is being taken
         self._reconcile_warned_at: dict[int, float] = {}
+        # market_id -> (description SHA-256, when last written to the marks file)
+        self._descriptions_written: dict[str, tuple[str, float]] = {}
 
     @property
     def live(self) -> bool:
@@ -551,6 +558,7 @@ class Trader:
                 # Data-plane error: logged and counted, never a broker failure.
                 logger.warning("Reprice failed for %s: %s", pos.market_id[:16], exc)
                 self.reprice_errors += 1
+        self.positions.flush()  # the pass's quotes, in one write
 
     def _reprice(self, pos: Position, spot: float | None) -> None:
         if spot is None or pos.asset not in self.vol_surfaces:
@@ -847,7 +855,9 @@ class Trader:
             self._last_marks_at = time.time()
             snapshot = {
                     "event": "market_marks",
-                    "schema_version": 2,
+                    # 3: contract.description_sha256 on every row; the description
+                    # text itself only per MARKS_DESCRIPTION_INTERVAL_SECS.
+                    "schema_version": 3,
                     "ts": _now_iso(),
                     "pricing_model": self.config.pricing_model,
                     "spots": {a: spots.get(a) for a in self.config.assets},
@@ -858,14 +868,15 @@ class Trader:
                     "model_consensus": self.config.model_consensus,
                     "market_data_at": market_data_at.isoformat() if market_data_at else None,
                 }
-            self.record(snapshot)
-            if self.research_submit is not None:
+            self.record({**snapshot, "rows": [self._persisted_mark_row(row) for row in self._marks]})
+            if self.research_submit is not None:  # research reads every row's full contract
                 try:
                     self.research_submit(snapshot)
                 except Exception as exc:
                     logger.warning("Research capture submit failed: %s", exc)
                     _inc(stats, "research_submit_errors")
         self._marks = None
+        self.positions.flush()  # held positions' quotes from this scan, in one write
         if self.live:
             # After this scan's buys, so the recorded balance is current. Live
             # only: shadow and paper never touch the wallet.
@@ -878,6 +889,19 @@ class Trader:
         self.risk.record_scan(errors=int(stats["market_errors"]), attempted=int(stats["parse_attempted"]))
         self.record(stats)
         return stats
+
+    def _persisted_mark_row(self, row: dict[str, object]) -> dict[str, object]:
+        """``row`` as written to the marks file: its description only when due."""
+        contract = row.get("contract")
+        digest = contract.get("description_sha256") if isinstance(contract, dict) else None
+        if not digest:
+            return row
+        market_id, now = str(row["id"]), time.time()
+        written = self._descriptions_written.get(market_id)
+        if written is None or written[0] != digest or now - written[1] >= MARKS_DESCRIPTION_INTERVAL_SECS:
+            self._descriptions_written[market_id] = (str(digest), now)
+            return row
+        return {**row, "contract": {k: v for k, v in contract.items() if k != "description"}}
 
     def process_market(
         self,
@@ -946,8 +970,6 @@ class Trader:
         if self.positions.closed_within(market.market_id, cfg.reentry_cooldown_secs):
             logger.debug("Cooldown active for %s — skip re-entry", market.market_id[:16])
             return None
-        if not self.check_entry_gate(market_data_at):
-            return None
         if market.hours_to_resolution < cfg.min_entry_hours or (
             cfg.max_entry_hours and market.hours_to_resolution > cfg.max_entry_hours
         ):
@@ -985,6 +1007,11 @@ class Trader:
         if vol_source in NO_ENTRY_VOL_SOURCES:
             _inc(stats, "vol_blocked")
             logger.info("[ENTRY_SKIPPED] %s vol source %s", market.market_id[:16], vol_source)
+            return None
+        # Re-checked per candidate, not per market: an earlier entry in this
+        # scan may have closed the gate (an ambiguous order, a tripped breaker).
+        # scan() evaluates it once up front for the log and the exporter.
+        if not self.check_entry_gate(market_data_at):
             return None
 
         book = self.executor.get_order_book(side.token_id, fallback_bid=side.bid, fallback_ask=side.ask)
@@ -1305,6 +1332,9 @@ def _mark_row(market: ActiveMarket, params: MarketParams, pricing: Pricing, spot
         )},
     }
     row["contract"]["question"] = market.question
+    description = row["contract"].get("description")
+    if isinstance(description, str) and description:
+        row["contract"]["description_sha256"] = hashlib.sha256(description.encode()).hexdigest()
     if (params.option_type in (OptionType.BARRIER, OptionType.BARRIER_DOWN)
             and pricing.forward is not None and pricing.smile_sigma is not None and pricing.valued_at is not None):
         try:

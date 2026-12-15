@@ -54,7 +54,7 @@ Compose reads only the variables named in `docker-compose.yml`. **Don't use `env
 | `POLYMARKET_API_*` | `--live` only. Derived from the private key at startup if not set |
 | `POLYMARKET_SIGNATURE_TYPE`, `POLYMARKET_FUNDER` | Proxy wallets (`SIGNATURE_TYPE=1`) |
 
-The live service and `migrate_pusd_v2.py` read only the `POLYMARKET_*` names. The shared `.env` on helios also holds the old `crypto_up_or_down` bot's `PRIVATE_KEY`, `CLOB_API_*` and `FUNDER_ADDRESS`, and accepting those aliases would let live sign with that wallet. Read-only helpers such as `reconcile_nav.py` still fall back to them, so set `POLYMARKET_PRIVATE_KEY` before running them against the live wallet.
+The live service and `migrate_pusd_v2.py` read only the `POLYMARKET_*` names (the live executor enforces this in code, not only through Compose). The shared `.env` on helios also holds the old `crypto_up_or_down` bot's `PRIVATE_KEY`, `CLOB_API_*` and `FUNDER_ADDRESS`, and accepting those aliases would let live sign with that wallet. Read-only helpers such as `reconcile_nav.py` still fall back to them, so set `POLYMARKET_PRIVATE_KEY` before running them against the live wallet.
 
 **Shadow and paper modes never read the wallet key.** Order books, market info and fee rates all come from public CLOB endpoints, so the base `docker-compose.yml` passes no Polymarket secrets.
 
@@ -204,7 +204,7 @@ All of these are in the state directory.
 | `turtlequant-risk.json` | High-water mark, breaker, entry-gate state; live adds the last CLOB pUSD balance it read (`wallet_collateral_usd`, `wallet_balance_at`) | Bounded |
 | `turtlequant-history.jsonl` | Trade and ops events (`open`, `close`, `order`, `failed_order`, `entry_gate`, …), fsynced | One line per trade action |
 | `turtlequant-diagnostics.jsonl[.1-.3]` | Per-scan `scan_summary`, `signal_evaluation`, `shadow_quote` | Rotated at 64 MiB, 3 backups (`DIAGNOSTICS_MAX_BYTES`, `DIAGNOSTICS_BACKUP_COUNT`) |
-| `turtlequant-marks.jsonl[.1-.60]` | Every 15 min: each priced market's bid/ask plus legacy and smile probabilities (`market_marks`), used by `evaluate_models.py` | Rotated at 64 MiB. Compose keeps 60 backups (the code default is 4), about 2 months and ~4 GB at ~65 MB/day (`MARKS_MAX_BYTES`, `MARKS_BACKUP_COUNT`) |
+| `turtlequant-marks.jsonl[.1-.60]` | Every 15 min: each priced market's bid/ask plus legacy and smile probabilities (`market_marks`), used by `evaluate_models.py` | Rotated at 64 MiB. Compose keeps 60 backups (the code default is 4), about 2 months at ~65 MB/day (`MARKS_MAX_BYTES`, `MARKS_BACKUP_COUNT`). Since schema 3 (2026-12-15) each market's description, 54% of a snapshot, is written once a day per market rather than every 15 min; every row keeps `contract.description_sha256`. Expect roughly half the growth, so the same backups cover about twice as long |
 | `unclassified_markets.jsonl` | Each unparsed question, once, for parser review | Bounded by distinct questions |
 | `turtlequant-bot.log[.1-.5]` | Bot log | Rotated at 10 MiB |
 
