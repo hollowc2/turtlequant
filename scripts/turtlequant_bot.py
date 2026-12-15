@@ -483,8 +483,7 @@ def main() -> None:
             sys.exit(1)
     if persist:
         from turtlequant.history import append_history_once
-        for event in pos_mgr.accounting_events.values():
-            append_history_once(state_dir, event)
+        append_history_once(state_dir, *pos_mgr.accounting_events.values())
     risk_controls = RiskControls.load(state_dir, pos_mgr.current_nav, persist=persist)
     if persist and pos_mgr.accounting_events:
         # Finish a receipt repair or order recovery even if it crashed after

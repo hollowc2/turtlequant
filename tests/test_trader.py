@@ -1142,3 +1142,65 @@ def test_live_exit_that_fails_to_build_neither_halts_entries_nor_trips_the_break
     assert ledger.outstanding() == []
     assert trader.positions.has_position("m-1")
     assert trader.risk.consecutive_failures == 0
+
+
+class SellingLiveClob(FakeClob):
+    """Live broker that fills a sell at the best bid, and reports it on lookup."""
+
+    def __init__(self, **kwargs):
+        super().__init__(**kwargs)
+        self.response: dict | None = None
+
+    def create_market_order(self, order_args):
+        return order_args
+
+    def post_order(self, order_args, _order_type):
+        price = self.bids[0][0]
+        self.response = {
+            "success": True, "status": "matched", "orderID": "sell-1",
+            "makingAmount": str(order_args.amount), "takingAmount": str(order_args.amount * price),
+        }
+        return self.response
+
+    def get_order(self, order_id):
+        assert order_id == "sell-1"
+        return self.response
+
+    def get_trades(self, _params):
+        shares = float(self.response["makingAmount"])
+        return [{"taker_order_id": "sell-1", "status": "CONFIRMED", "trader_side": "TAKER",
+                 "size": str(shares), "price": str(self.bids[0][0]), "fee_rate_bps": "700"}]
+
+
+def test_live_exit_is_not_applied_twice_after_a_crash_before_the_journal_ack(tmp_path):
+    from turtlequant.order_reconciliation import reconcile_outstanding
+
+    ledger = OrderIntentLedger(tmp_path / "intents.sqlite3")
+    clob = SellingLiveClob(bids=((0.70, 500),), asks=((0.72, 500),))
+    trader = make_trader(
+        tmp_path, mode="live", intents=ledger, clob=clob,
+        executor=ExecutionClient(mode="live", allow_live=True, clob_client=clob),
+    )
+    hold(trader)
+
+    class Killed(BaseException):
+        """The process dies here; no handler runs."""
+
+    def crash(_intent_id):
+        raise Killed
+
+    trader.intents.reconcile = crash
+    with pytest.raises(Killed):
+        trader.reprice_positions()
+    nav_after_sale = json.loads((tmp_path / "positions.json").read_text())["nav"]
+
+    # Restart: the state on disk already holds the sale; the intent is still outstanding.
+    ledger = OrderIntentLedger(tmp_path / "intents.sqlite3")
+    assert len(ledger.outstanding()) == 1
+    restarted = PositionManager(starting_nav=1000.0, positions_file=tmp_path / "positions.json")
+    assert not restarted.has_position("m-1")
+    reconcile_outstanding(ledger, ExecutionClient(mode="live", allow_live=True, clob_client=clob), restarted, tmp_path)
+
+    assert restarted.current_nav == nav_after_sale
+    assert ledger.outstanding() == []
+    assert [e["event"] for e in events(tmp_path) if e["event"] in ("close", "partial_close")] == ["close"]

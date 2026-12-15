@@ -36,9 +36,10 @@ class RedemptionLifecycle:
         self.project()
 
     def project(self):
-        for event in self.positions.redemption_events.values():
+        events = list(self.positions.redemption_events.values())
+        for event in events:
             self.risk.apply_redemption(event, self.positions.marked_equity())
-            append_history_once(self.state_dir, event)
+        append_history_once(self.state_dir, *events)
 
     def read(self, key):
         row = self.db.execute(

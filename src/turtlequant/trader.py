@@ -41,7 +41,12 @@ from turtlequant.market_parser import (
 )
 from turtlequant.market_scanner import ActiveMarket, MarketScanner
 from turtlequant.order_intents import OrderIntentLedger
-from turtlequant.order_reconciliation import ReconciliationError, project_recovery, reconcile_intent
+from turtlequant.order_reconciliation import (
+    ReconciliationError,
+    intent_event_id,
+    project_recovery,
+    reconcile_intent,
+)
 from turtlequant.position_manager import (
     ExitDecision,
     Position,
@@ -358,6 +363,18 @@ class Trader:
                 intent_id,
                 result.error or result.status,
             )
+
+    def _commit_fill(self, intent_id: int | None, result: ExecutionResult, event: dict[str, object]) -> None:
+        """Put a live fill's open/close in the accounting outbox, inside the position change's write.
+
+        Until its intent is acknowledged, a crash leaves the intent outstanding;
+        recovery then finds this event under the same key and does not apply
+        the fill a second time.
+        """
+        if intent_id is None:
+            return
+        event["event_id"] = intent_event_id(intent_id, result.order_id, "fill")
+        self.positions.accounting_events[str(event["event_id"])] = event
 
     def market_has_open_intent(self, market_id: str) -> bool:
         return self.intents is not None and bool(self.intents.outstanding(market_id))
@@ -733,19 +750,15 @@ class Trader:
             )
             return result
         filled_price = result.avg_price if result.avg_price > 0 else book.best_bid
-        closed, pnl = self.positions.close_position(
-            pos.market_id,
-            exit_price=filled_price,
-            reason=reason,
-            filled_shares=result.filled_shares,
-            exit_fee_usd=result.fee_usd,
-        )
-        if intent_id is not None:
-            self.intents.reconcile(intent_id)
-        self.risk.record_realized_pnl(pnl)
-        self.risk.record_success(self.positions.marked_equity())
-        self.record(
-            {
+        with self.positions.atomic():
+            closed, pnl = self.positions.close_position(
+                pos.market_id,
+                exit_price=filled_price,
+                reason=reason,
+                filled_shares=result.filled_shares,
+                exit_fee_usd=result.fee_usd,
+            )
+            exit_event = {
                 "event": "close" if result.complete else "partial_close",
                 "market_id": pos.market_id,
                 "asset": pos.asset,
@@ -766,7 +779,12 @@ class Trader:
                 "book_source": book.source,
                 "ts": _now_iso(),
             }
-        )
+            self._commit_fill(intent_id, result, exit_event)
+        if intent_id is not None:
+            self.intents.reconcile(intent_id)
+        self.risk.record_realized_pnl(pnl)
+        self.risk.record_success(self.positions.marked_equity())
+        self.record(exit_event)
         if closed and closed.fill_confirmed and result.complete:
             self.notify_exit(closed, filled_price, pnl, reason)
         return result
@@ -1199,22 +1217,19 @@ class Trader:
             outcome=side.outcome,
             no_token_id=market.no_token_id,
         )
-        self.positions.open_position(pos)
-        self.positions.confirm_fill(
-            market.market_id,
-            result.avg_price,
-            yes_token_id=market.yes_token_id,
-            size_usd=result.filled_usd,
-            token_size=result.filled_shares,
-            bid=book.best_bid,
-            ask=book.best_ask,
-            fee_usd=result.fee_usd,
-        )
-        if intent_id is not None:
-            self.intents.reconcile(intent_id)
-        self.risk.record_success(self.positions.marked_equity())
-        self.record(
-            {
+        with self.positions.atomic():
+            self.positions.open_position(pos)
+            self.positions.confirm_fill(
+                market.market_id,
+                result.avg_price,
+                yes_token_id=market.yes_token_id,
+                size_usd=result.filled_usd,
+                token_size=result.filled_shares,
+                bid=book.best_bid,
+                ask=book.best_ask,
+                fee_usd=result.fee_usd,
+            )
+            open_event = {
                 "event": "open",
                 "market_id": market.market_id,
                 "question": market.question[:120],
@@ -1244,7 +1259,11 @@ class Trader:
                 "fill_confirmed": True,
                 "ts": _now_iso(),
             }
-        )
+            self._commit_fill(intent_id, result, open_event)
+        if intent_id is not None:
+            self.intents.reconcile(intent_id)
+        self.risk.record_success(self.positions.marked_equity())
+        self.record(open_event)
         self.notify_entry(pos, model_prob=model_prob, bid=book.best_bid, ask=book.best_ask, sigma=sigma)
         return result
 
