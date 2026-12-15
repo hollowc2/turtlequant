@@ -146,7 +146,7 @@ def test_marks_include_replay_inputs_and_capture_failure_does_not_change_trades(
     result=trader.scan()
     saved=events(tmp_path,MARKS_JSONL)[0]
     r=saved["rows"][0]
-    assert saved["schema_version"]==2 and r["spot"]==84000
+    assert saved["schema_version"]==3 and r["spot"]==84000
     assert r["sigma_legacy"]==.6 and r["sigma_smile"]==.5
     assert r["forward"]==84500 and r["dsigma_dk"]==-.000001 and r["valued_at"]
     assert r["candidate_p_yes"] is None  # European market: not a touch candidate

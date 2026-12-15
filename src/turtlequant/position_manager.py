@@ -125,6 +125,7 @@ class PositionManager:
     redemption_events: dict[str, dict] = field(default_factory=dict, repr=False)
     accounting_events: dict[str, dict] = field(default_factory=dict, repr=False)
     _in_atomic: bool = field(default=False, init=False, repr=False)
+    _quotes_unsaved: bool = field(default=False, init=False, repr=False)
     _atomic_dirty: bool = field(default=False, init=False, repr=False)
 
     def __post_init__(self) -> None:
@@ -241,25 +242,28 @@ class PositionManager:
         ask: float | None = None,
         observed_at: datetime | None = None,
     ) -> bool:
-        """Persist the latest market snapshot for an open position.
+        """Record the latest market snapshot for an open position.
 
         This keeps the last observed real quote available even if the market
-        later falls out of the active scan set.
+        later falls out of the active scan set. Identity changes (token or
+        condition ids) are saved at once; quotes are saved by the next save or
+        ``flush``, so a pass over many positions writes the file once.
         """
         pos = self._positions.get(market_id)
         if not pos:
             return False
 
-        changed = False
+        identity_changed = False
         if yes_token_id and yes_token_id != pos.yes_token_id:
             pos.yes_token_id = yes_token_id
-            changed = True
+            identity_changed = True
         if condition_id and condition_id != pos.condition_id:
             pos.condition_id = condition_id
-            changed = True
+            identity_changed = True
         if no_token_id and no_token_id != pos.no_token_id:
             pos.no_token_id = no_token_id
-            changed = True
+            identity_changed = True
+        changed = identity_changed
         if yes_price is not None and yes_price > 0:
             pos.last_yes_price = yes_price
             pos.last_yes_price_at = (observed_at or datetime.now(UTC)).isoformat()
@@ -270,9 +274,16 @@ class PositionManager:
         if ask is not None and ask > 0:
             pos.last_ask = ask
             changed = True
-        if changed:
+        if identity_changed:
             self._save()
+        elif changed:
+            self._quotes_unsaved = True
         return changed
+
+    def flush(self) -> None:
+        """Save quotes recorded since the last write, if any."""
+        if self._quotes_unsaved:
+            self._save()
 
     def close_position(
         self,
@@ -611,6 +622,7 @@ class PositionManager:
             os.replace(tmp_file, self.positions_file)
             from .state_lock import fsync_directory
             fsync_directory(self.positions_file.parent)
+            self._quotes_unsaved = False
         except OSError as exc:
             raise StatePersistenceError("position state was not persisted; halt trading") from exc
 

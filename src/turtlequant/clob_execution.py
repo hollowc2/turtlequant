@@ -62,34 +62,24 @@ class FeeSchedule:
 DEFAULT_CRYPTO_FEE = FeeSchedule(rate=0.07, exponent=1.0)
 
 
-def _polymarket_env() -> tuple[str, str, str, str, int, str]:
-    """Return (private_key, api_key, api_secret, api_passphrase, signature_type, funder)."""
-    private_key = os.getenv("POLYMARKET_PRIVATE_KEY") or os.getenv("PRIVATE_KEY", "")
-    api_key = (
-        os.getenv("POLYMARKET_API_KEY")
-        or os.getenv("CLOB_API_KEY")
-        or os.getenv("API_KEY", "")
-    )
-    api_secret = (
-        os.getenv("POLYMARKET_API_SECRET")
-        or os.getenv("CLOB_API_SECRET")
-        or os.getenv("SECRET", "")
-    )
-    api_passphrase = (
-        os.getenv("POLYMARKET_API_PASSPHRASE")
-        or os.getenv("CLOB_API_PASSPHRASE")
-        or os.getenv("PASSPHRASE", "")
-    )
-    signature_type = int(
-        os.getenv("POLYMARKET_SIGNATURE_TYPE", os.getenv("SIGNATURE_TYPE", "0"))
-    )
-    funder = ""
-    if signature_type:
-        funder = (
-            os.getenv("POLYMARKET_FUNDER")
-            or os.getenv("FUNDER_ADDRESS")
-            or os.getenv("DEPOSIT_WALLET_ADDRESS", "")
-        )
+def _polymarket_env(*, legacy_aliases: bool = False) -> tuple[str, str, str, str, int, str]:
+    """Return (private_key, api_key, api_secret, api_passphrase, signature_type, funder).
+
+    Live trading reads only the POLYMARKET_* names: helios's shared .env also
+    holds another bot's PRIVATE_KEY / CLOB_API_* / FUNDER_ADDRESS, and falling
+    back to them would sign with that bot's wallet. Read-only helpers may opt
+    in to those aliases with ``legacy_aliases=True``.
+    """
+
+    def read(name: str, alias: str, default: str = "") -> str:
+        return os.getenv(name) or (os.getenv(alias, default) if legacy_aliases else default)
+
+    private_key = read("POLYMARKET_PRIVATE_KEY", "PRIVATE_KEY")
+    api_key = read("POLYMARKET_API_KEY", "CLOB_API_KEY")
+    api_secret = read("POLYMARKET_API_SECRET", "CLOB_API_SECRET")
+    api_passphrase = read("POLYMARKET_API_PASSPHRASE", "CLOB_API_PASSPHRASE")
+    signature_type = int(read("POLYMARKET_SIGNATURE_TYPE", "SIGNATURE_TYPE", "0") or "0")
+    funder = read("POLYMARKET_FUNDER", "FUNDER_ADDRESS") if signature_type else ""
     return private_key, api_key, api_secret, api_passphrase, signature_type, funder
 
 
@@ -512,7 +502,7 @@ class ExecutionClient:
 
         private_key, api_key, api_secret, api_passphrase, signature_type, funder = _polymarket_env()
         if not private_key:
-            raise RuntimeError("POLYMARKET_PRIVATE_KEY or PRIVATE_KEY is required for live CLOB execution")
+            raise RuntimeError("POLYMARKET_PRIVATE_KEY is required for live CLOB execution")
 
         kwargs: dict[str, Any] = {
             "host": self.host,

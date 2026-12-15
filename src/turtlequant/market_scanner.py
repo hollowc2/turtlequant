@@ -43,6 +43,9 @@ GAMMA_UP_OR_DOWN_TAG_ID = 102127
 _PAGE_SIZE = 100
 _MAX_PAGES = 10
 _CACHE_TTL_SECS = 15 * 60
+# A reprice asks Gamma for one market's resolution and then its quote; both
+# read the same /markets/{id} object, so reuse it for this long.
+_MARKET_REUSE_SECS = 5.0
 _WARNING_COOLDOWN_SECS = 5 * 60
 
 
@@ -94,6 +97,7 @@ class MarketScanner:
         # request). Cache fallbacks keep the old value so staleness shows.
         self.markets_fetched_at: datetime | None = None
         self._price_cache: dict[str, tuple[tuple[float, float], float]] = {}
+        self._market_cache: dict[str, tuple[Any, float]] = {}
         self._last_warning_at: dict[str, float] = {}
         # Per-scan funnel: markets fetched, then how many each filter rejected.
         self.last_scan_counts: dict[str, int] = {}
@@ -279,7 +283,7 @@ class MarketScanner:
         Returns None when Gamma is unreachable (after a short-lived cache).
         """
         try:
-            raw = self._get_json(f"{GAMMA_API_BASE}/markets/{market_id}")
+            raw = self._get_market(market_id)
             bid = float(raw.get("bestBid") or 0.0)
             ask = float(raw.get("bestAsk") or 0.0)
             if not (0.0 <= bid <= 1.0 and 0.0 <= ask <= 1.0):
@@ -310,7 +314,7 @@ class MarketScanner:
         Protocol V2 markets leave it null and report ``resolutionStatus``.
         """
         try:
-            raw = self._get_json(f"{GAMMA_API_BASE}/markets/{market_id}")
+            raw = self._get_market(market_id)
             if not raw.get("closed") or _resolution_status(raw) != "resolved":
                 return None
             prices = _coerce_list(raw.get("outcomePrices"))
@@ -324,6 +328,15 @@ class MarketScanner:
                 f"resolution:{market_id}", "fetch_resolution(%s) failed: %s", market_id, exc
             )
             return None
+
+    def _get_market(self, market_id: str) -> Any:
+        """Gamma's /markets/{id}, reused for _MARKET_REUSE_SECS (only successful reads are kept)."""
+        cached = self._market_cache.get(market_id)
+        if cached is not None and time.monotonic() - cached[1] < _MARKET_REUSE_SECS:
+            return cached[0]
+        raw = self._get_json(f"{GAMMA_API_BASE}/markets/{market_id}")
+        self._market_cache[market_id] = (raw, time.monotonic())
+        return raw
 
     def _get_json(self, url: str, params: dict[str, Any] | None = None) -> Any:
         resp = self._session.get(url, params=params, timeout=REQUEST_TIMEOUT)
