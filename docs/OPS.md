@@ -69,12 +69,12 @@ The exporter is built from the same lockfile as the bot. It mounts only `src/` a
 | Grafana dashboard | `grafana/dashboards/turtlequant.json`, provisioned by `/opt/monitoring` (provider `turtlequant`) |
 | Prometheus scrape | Job `turtlequant` → `turtlequant-grafana-exporter:8004` on `monitoring_net` |
 | Alert rules | `/opt/monitoring/prometheus-alerts/turtlequant.yml` (repo copy: `monitoring/prometheus-alerts.yml`) |
-| Notifications | Alertmanager in `/opt/monitoring` sends operational alerts to Discord. Shadow-soak alerts appear only in Prometheus and Grafana |
+| Notifications | Alertmanager in `/opt/monitoring` sends TurtleQuant alerts only to the Discord errors (infra) channel, never the trade channel. Shadow-soak alerts appear only in Prometheus and Grafana |
 
 ### Discord messages and errors
 
 `turtlequant-discord-logs` forwards warnings, errors and critical messages to
-Discord `#msg`, labeling each batch `LIVE` or `SHADOW`. Routine scan, repricing
+the Discord errors (infra) channel, labeling each batch `LIVE` or `SHADOW`. Routine scan, repricing
 and HTTP success messages stay in the bot logs. This independent
 Compose project reads the rotating logs without restarting either trading
 bot. Existing fill notifications retain their own webhook.
