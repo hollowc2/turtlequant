@@ -843,3 +843,14 @@ def test_v2_router_plan_is_unsigned_exact_amount_call(tmp_path, monkeypatch):
         backend.prepare(pos, {**plan, "protocol": "v1"})
     with pytest.raises(ValueError, match="partial/excess"):
         backend.prepare(pos, {**plan, "balance_base": 1})
+
+
+def test_has_attempt_only_after_network_activity(tmp_path):
+    mgr, risk, chain = setup_state(tmp_path)
+    life = RedemptionLifecycle(tmp_path, mgr, risk, chain)
+    pos = mgr.get_position("m")
+
+    assert life.step(pos) == "ready"  # planning alone writes no ledger row
+    assert not life.has_attempt(pos)
+    life.step(pos, execute=True)
+    assert chain.sends == 1 and life.has_attempt(pos)
