@@ -5,7 +5,7 @@ from datetime import UTC, datetime, timedelta
 import pytest
 
 from turtlequant.clob_execution import BookLevel, FeeSchedule, OrderBook
-from turtlequant.research_capture import MinuteEvidence, ResearchCapture, rule_start, write_gzip
+from turtlequant.research_capture import MinuteEvidence, ResearchCapture, rule_start, smile_rows, write_gzip
 
 ASOF = datetime(2026,11,1,12,tzinfo=UTC)
 
@@ -152,3 +152,95 @@ def test_marks_include_replay_inputs_and_capture_failure_does_not_change_trades(
     assert r["candidate_p_yes"] is None  # European market: not a touch candidate
     assert result["research_submit_errors"]==1 and result["market_errors"]==0
     assert trader.positions.has_position("m-1")
+
+
+def _capture():
+    capture = object.__new__(ResearchCapture)
+    capture.max_books = 0
+    capture.book_cursor = capture.dropped = 0
+    capture.code_hashes = {}
+    return capture
+
+
+class _NoMinutes:
+    def update(self, *args): return {}
+    def touch(self, *args): return {"state": "unknown"}
+
+
+DERIBIT_ROWS = [
+    {"instrument_name": "BTC-29JAN27-50000-C", "mark_iv": 57.5, "bid_price": 0.031, "ask_price": 0.033,
+     "underlying_price": 50_500.0, "volume_usd": 1.0},
+    {"instrument_name": "BTC-29JAN27-45000-P", "mark_iv": 62.0, "bid_price": None, "ask_price": 0.02,
+     "underlying_price": 50_500.0},
+]
+
+
+def test_raw_smiles_are_stored_columnar_and_read_back_for_rescoring():
+    source = snapshot([row()]) | {"deribit_smiles": {
+        "btc": {"source": "deribit", "currency": "BTC", "fetched_at": ASOF.isoformat(), "stale": False,
+                "rows": DERIBIT_ROWS},
+        "eth": {"status": "unavailable"},
+    }}
+
+    result = _capture().enrich(source, None, _NoMinutes())
+
+    btc = result["deribit_smiles"]["btc"]
+    assert result["research_schema_version"] == 2
+    assert btc["status"] == "captured" and btc["row_count"] == 2 and btc["fetched_at"] == ASOF.isoformat()
+    assert btc["fields"][0] == "instrument_name" and all(isinstance(r, list) for r in btc["rows"])
+    assert result["deribit_smiles"]["eth"] == {"status": "unavailable"}
+    # Only unused fields (volume_usd) and nulls are dropped on the way back.
+    expected = [{k: v for k, v in r.items() if v is not None and k != "volume_usd"} for r in DERIBIT_ROWS]
+    assert smile_rows(result, "btc") == expected
+    assert smile_rows(result, "eth") == []
+    assert source["deribit_smiles"]["btc"]["rows"] is DERIBIT_ROWS  # the submitted snapshot is untouched
+    json.dumps(result, allow_nan=False)  # write_gzip's contract
+
+
+def test_snapshots_without_smiles_still_enrich():
+    result = _capture().enrich(snapshot([row()]), None, _NoMinutes())
+    assert result["deribit_smiles"] == {} and smile_rows(result, "btc") == []
+
+
+def test_captured_rows_rebuild_the_surface_the_bot_priced_with(monkeypatch):
+    from test_vol_surface import _BookSummarySession, _book_rows
+
+    from turtlequant.vol_surface import VolSurface
+
+    monkeypatch.delenv("DERIBIT_CLIENT_ID", raising=False)
+    live = VolSurface(asset="btc", _session=_BookSummarySession(_book_rows()))
+    expiry = datetime.now(UTC) + timedelta(days=30)
+    priced = live.smile(50_000, 52_000, expiry)
+    stored = _capture().enrich(snapshot([row()]) | {"deribit_smiles": {"btc": live.raw_smile()}}, None, _NoMinutes())
+
+    rebuilt = VolSurface(asset="btc", _session=_BookSummarySession(smile_rows(stored, "btc")))
+
+    assert rebuilt.smile(50_000, 52_000, expiry) == pytest.approx(priced)
+
+
+def test_research_gets_raw_smiles_but_marks_do_not(tmp_path):
+    from test_trader import FakeVol, events, make_trader
+
+    from turtlequant.history import MARKS_JSONL
+
+    class SmileVol(FakeVol):
+        def raw_smile(self):
+            return {"source": "deribit", "fetched_at": ASOF.isoformat(), "stale": False, "rows": DERIBIT_ROWS}
+
+    class BrokenVol(FakeVol):
+        def raw_smile(self):
+            raise RuntimeError("boom")
+
+    trader = make_trader(tmp_path, vol=SmileVol(smile=(.5, -.000001, 84500.)))
+    trader.vol_surfaces["eth"] = BrokenVol()
+    submitted = []
+    trader.research_submit = submitted.append
+
+    result = trader.scan()
+
+    (research,) = submitted
+    assert research["deribit_smiles"]["btc"]["rows"] is DERIBIT_ROWS
+    assert research["deribit_smiles"]["eth"] == {"status": "error", "error_type": "RuntimeError"}
+    assert "deribit_smiles" not in events(tmp_path, MARKS_JSONL)[0]
+    assert result.get("research_submit_errors", 0) == 0
+    assert result["market_errors"] == 0

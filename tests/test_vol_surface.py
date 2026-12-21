@@ -151,3 +151,48 @@ def test_smile_buckets_are_reused_until_the_surface_or_spot_changes():
     assert surface._interpolate(100.0, 100.0, expiry) == pytest.approx(0.60)  # the 100 call is OTM
     assert surface._interpolate(101.0, 101.0, expiry) == pytest.approx(0.65)  # now the 100 put is
     assert surface._spot_buckets[1] == 101.0
+
+
+class _BookSummarySession:
+    """Serves one get_book_summary_by_currency payload."""
+
+    def __init__(self, rows):
+        self.rows = rows
+        self.calls = 0
+
+    def get(self, _url, **_kwargs):
+        self.calls += 1
+        rows = self.rows
+
+        class Response:
+            def raise_for_status(self):
+                pass
+
+            def json(self):
+                return {"result": rows}
+
+        return Response()
+
+
+def _book_rows():
+    expiry = (datetime.now(UTC) + timedelta(days=30)).strftime("%d%b%y").upper()
+    return [
+        {"instrument_name": f"BTC-{expiry}-{k}-{t}", "mark_iv": iv, "bid_price": 0.01, "ask_price": 0.012,
+         "underlying_price": 50_500.0}
+        for k, t, iv in ((45000, "P", 62.0), (50000, "P", 58.0), (50000, "C", 57.5), (55000, "C", 56.0))
+    ]
+
+
+def test_raw_smile_keeps_the_rows_the_surface_was_built_from(monkeypatch):
+    monkeypatch.delenv("DERIBIT_CLIENT_ID", raising=False)
+    rows = _book_rows()
+    surface = VolSurface(asset="btc", _session=_BookSummarySession(rows))
+    assert surface.raw_smile() is None
+
+    surface.get_iv(50_000, 50_000, datetime.now(UTC) + timedelta(days=30))
+    raw = surface.raw_smile()
+
+    assert raw["rows"] is rows  # a reference, not a copy
+    assert raw["currency"] == "BTC" and raw["stale"] is False
+    assert raw["source"].endswith("/get_book_summary_by_currency")
+    assert abs(datetime.fromisoformat(raw["fetched_at"]).timestamp() - surface._last_deribit_fetch) < 1e-3

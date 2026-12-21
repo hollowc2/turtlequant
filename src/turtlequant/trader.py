@@ -907,7 +907,8 @@ class Trader:
             self.record({**snapshot, "rows": [self._persisted_mark_row(row) for row in self._marks]})
             if self.research_submit is not None:  # research reads every row's full contract
                 try:
-                    self.research_submit(snapshot)
+                    # Raw Deribit smiles go to research only; marks stay their size.
+                    self.research_submit({**snapshot, "deribit_smiles": self._raw_smiles()})
                 except Exception as exc:
                     logger.warning("Research capture submit failed: %s", exc)
                     _inc(stats, "research_submit_errors")
@@ -925,6 +926,16 @@ class Trader:
         self.risk.record_scan(errors=int(stats["market_errors"]), attempted=int(stats["parse_attempted"]))
         self.record(stats)
         return stats
+
+    def _raw_smiles(self) -> dict[str, object]:
+        """Each asset's raw Deribit smile, or why it is missing; never raises."""
+        smiles: dict[str, object] = {}
+        for asset, vs in self.vol_surfaces.items():
+            try:
+                smiles[asset] = vs.raw_smile() or {"status": "unavailable"}
+            except Exception as exc:
+                smiles[asset] = {"status": "error", "error_type": type(exc).__name__}
+        return smiles
 
     def _persisted_mark_row(self, row: dict[str, object]) -> dict[str, object]:
         """``row`` as written to the marks file: its description only when due."""

@@ -90,6 +90,9 @@ class VolSurface:
         default=None, init=False, repr=False
     )
     _spot_buckets: tuple[list[IVPoint], float, _Buckets] | None = field(default=None, init=False, repr=False)
+    # The book-summary rows behind _iv_points, kept for research capture. The
+    # list is replaced on refresh and never mutated, so a reader can hold it.
+    _raw_rows: list[dict] = field(default_factory=list, init=False, repr=False)
     last_source: str = field(default="unknown", init=False)
 
     def get_iv(self, spot: float, strike: float, expiry: datetime) -> float:
@@ -135,6 +138,23 @@ class VolSurface:
         up, down = self._interpolate_forward(strike + h, expiry), self._interpolate_forward(strike - h, expiry)
         slope = (up - down) / (2 * h) if up is not None and down is not None else 0.0
         return sigma, slope, forward
+
+    def raw_smile(self) -> dict[str, object] | None:
+        """The Deribit rows the current surface was built from, with their fetch time; None before any.
+
+        No request and no copy: research capture compacts the rows on its own
+        thread, so any smile model can later be rescored on exactly what the
+        bot priced with.
+        """
+        if not self._raw_rows:
+            return None
+        return {
+            "source": f"{DERIBIT_API_BASE}/get_book_summary_by_currency",
+            "currency": _ASSET_TO_DERIBIT_CCY.get(self.asset),
+            "fetched_at": datetime.fromtimestamp(self._last_deribit_fetch, UTC).isoformat(),
+            "stale": self._is_stale(),
+            "rows": self._raw_rows,
+        }
 
     def forward(self, spot: float, expiry: datetime) -> float | None:
         """Forward for ``expiry``: log-linear in T through spot and the Deribit futures curve."""
@@ -264,6 +284,7 @@ class VolSurface:
             if points:
                 self._iv_points = points
                 self._forwards = forwards
+                self._raw_rows = data
                 self._last_deribit_fetch = time.time()
                 logger.info(
                     "Deribit: loaded %d IV points for %s",
