@@ -27,6 +27,34 @@ from turtlequant.http import REQUEST_TIMEOUT
 log = logging.getLogger(__name__)
 BINANCE_KLINES = "https://data-api.binance.vision/api/v3/klines"
 MINUTE = 60_000
+# Deribit book-summary fields kept per option, stored as one list per row.
+# bid_iv/ask_iv are absent today but kept in case Deribit starts sending them.
+SMILE_FIELDS = (
+    "instrument_name", "mark_iv", "mark_price", "bid_price", "ask_price", "mid_price", "bid_iv", "ask_iv",
+    "underlying_price", "underlying_index", "estimated_delivery_price", "interest_rate", "open_interest",
+    "volume", "last", "creation_timestamp",
+)
+
+
+def compact_smiles(smiles: dict | None) -> dict:
+    """Columnar copy of each asset's raw Deribit rows; a missing smile keeps its stated reason."""
+    out = {}
+    for asset, smile in (smiles or {}).items():
+        if not isinstance(smile, dict) or not isinstance(smile.get("rows"), list):
+            out[asset] = smile if isinstance(smile, dict) else {"status": "malformed"}
+            continue
+        rows = smile["rows"]
+        out[asset] = {**{k: v for k, v in smile.items() if k != "rows"}, "status": "captured",
+                      "fields": list(SMILE_FIELDS), "row_count": len(rows),
+                      "rows": [[row.get(f) for f in SMILE_FIELDS] for row in rows if isinstance(row, dict)]}
+    return out
+
+
+def smile_rows(snapshot: dict, asset: str) -> list[dict]:
+    """An asset's Deribit book-summary rows back from a schema-2 research snapshot, for rescoring."""
+    smile = (snapshot.get("deribit_smiles") or {}).get(asset) or {}
+    fields = smile.get("fields") or []
+    return [{f: v for f, v in zip(fields, row) if v is not None} for row in smile.get("rows") or []]
 
 
 def rule_start(row: dict) -> tuple[datetime | None, str]:
@@ -192,7 +220,10 @@ class ResearchCapture:
         temp.replace(self.directory / "status.json")
 
     def enrich(self, snapshot: dict, reader, minutes: MinuteEvidence) -> dict:
-        snapshot = json.loads(json.dumps(snapshot))
+        # Compact the smiles first so the deep copy below skips ~2,000 raw dicts.
+        smiles = compact_smiles(snapshot.get("deribit_smiles"))
+        snapshot = json.loads(json.dumps({k: v for k, v in snapshot.items() if k != "deribit_smiles"}))
+        snapshot["deribit_smiles"] = smiles
         rows = snapshot["rows"]
         as_of = datetime.fromisoformat(snapshot["ts"])
         lo, hi = snapshot["entry_window_hours"]
@@ -231,7 +262,7 @@ class ResearchCapture:
                         "fee_lookup_at":datetime.now(UTC).isoformat()}
                 except Exception as exc:
                     row["books"][outcome] = {"status":"error","error_type":type(exc).__name__}
-        snapshot.update(event="research_snapshot",research_schema_version=1,candidate_id="forward_flat_touch_v1",
+        snapshot.update(event="research_snapshot",research_schema_version=2,candidate_id="forward_flat_touch_v1",
                         captured_at=datetime.now(UTC).isoformat(),
                         book_sampling={"policy":"round_robin_all_entry_window_markets_before_trade_gates",
                                        "eligible":len(eligible),"selected":len(selected),"max_markets":self.max_books},

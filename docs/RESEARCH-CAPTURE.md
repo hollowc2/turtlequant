@@ -36,6 +36,22 @@ The worker independently enriches a copy of the snapshot with:
   exchange candles are used.
 - Sampling, dropped-snapshot counts, capture completion times, payload hash,
   and pricing/capture source-code hashes.
+- Since research schema 2: the **raw Deribit smile** behind the snapshot's
+  prices, under `deribit_smiles.<asset>`. These are the exact
+  `get_book_summary_by_currency` rows the vol surface was built from (no
+  extra request), with their `fetched_at`, `stale` flag and source URL.
+  Per-option fields (`SMILE_FIELDS` in `research_capture.py`) are stored
+  columnar: `fields` names the columns, and each entry of `rows` is one
+  option. They are `instrument_name`, `mark_iv`, `mark_price`, `bid_price`,
+  `ask_price`, `mid_price`, `bid_iv`/`ask_iv` (absent from Deribit today),
+  `underlying_price` (the expiry's forward), `underlying_index`,
+  `estimated_delivery_price`, `interest_rate`, `open_interest`, `volume`,
+  `last` and `creation_timestamp`. A missing smile keeps its reason
+  (`{"status": "unavailable"}` before the first fetch, or
+  `{"status": "error", ...}`). `research_capture.smile_rows(snapshot, asset)`
+  turns them back into book-summary rows, and a `VolSurface` fed those rows
+  reproduces the bot's smile, so any smile model can be rescored against
+  resolutions. The marks file does not carry them.
 
 ## Coverage and touch labels
 
@@ -78,6 +94,9 @@ the collector does not silently rewrite historical candles on later revisions.
 Under the mounted state directory, `research/` contains:
 
 - `snapshot-<UTC timestamp>.json.gz`: one atomic compressed snapshot per file.
+  Schema 2's raw Deribit smiles add about 47 KB per snapshot (about 1,800
+  BTC+ETH options), so about 4.4 MB/day or 130 MB/month at the 900-second
+  cadence.
 - `binance-raw-<asset>-<minute>-<payload hash>.json.gz`: immutable source pages.
 - `binance-minutes.sqlite`: derived minute index for coverage/touch checks.
 - `status.json`: last completion/error, run start, drops, sampling counts and
