@@ -326,6 +326,65 @@ def test_barrier_resolved_before_expiry_is_held_for_redemption_live(tmp_path):
     assert kinds(tmp_path) == ["pending_redemption"]
 
 
+class FakeRedemptions:
+    def __init__(self, attempted):
+        self.attempted = attempted
+        self.runs = []
+
+    def has_attempt(self, _pos):
+        return self.attempted
+
+    def run(self, *, execute, market_id):
+        self.runs.append(market_id)
+        return {market_id: "submitted"}
+
+
+def _resolved_live_claim(tmp_path, token_size, redemptions=None):
+    clob = FakeClob()
+    trader = make_trader(
+        tmp_path, mode="live", scanner=FakeScanner([], resolution=1.0), clob=clob,
+        executor=ExecutionClient(mode="live", allow_live=False, clob_client=clob),
+    )
+    trader.redemptions = redemptions
+    hold(trader, days=11, token_size=token_size, entry_price=0.309)
+    trader.positions.mark_pending_redemption("m-1", 1.0)
+    return trader
+
+
+def test_live_dust_claim_awaiting_redemption_is_written_off(tmp_path):
+    # Live 701502: 0.0065 shares of a YES that resolved at 1.0, left by an EV
+    # exit. Redeeming costs more gas than the $0.0065 it pays, so it sat
+    # pending for weeks and was re-planned on every reprice.
+    trader = _resolved_live_claim(tmp_path, 0.006505, FakeRedemptions(attempted=False))
+
+    trader.reprice_positions()
+
+    assert not trader.positions.has_position("m-1")
+    (close,) = [e for e in events(tmp_path) if e["event"] == "close"]
+    assert close["reason"] == "dust_writeoff"
+    assert close["pnl"] == pytest.approx(-0.309 * 0.006505)  # cost written off, payout never booked
+    assert trader.redemptions.runs == []
+
+
+def test_dust_claim_with_a_redemption_under_way_is_left_to_finish(tmp_path):
+    trader = _resolved_live_claim(tmp_path, 0.006505, FakeRedemptions(attempted=True))
+
+    trader.reprice_positions()
+
+    assert trader.positions.get_position("m-1").status == "pending_redemption"
+    assert trader.redemptions.runs == ["m-1"]
+    assert "close" not in kinds(tmp_path)
+
+
+def test_a_full_size_claim_still_waits_for_redemption(tmp_path):
+    trader = _resolved_live_claim(tmp_path, 10.0, FakeRedemptions(attempted=False))
+
+    trader.reprice_positions()
+
+    assert trader.positions.get_position("m-1").status == "pending_redemption"
+    assert trader.redemptions.runs == ["m-1"]
+
+
 def test_unresolved_expired_position_waits(tmp_path):
     trader = make_trader(tmp_path, scanner=FakeScanner([], resolution=None))
     hold(trader, days=-1)

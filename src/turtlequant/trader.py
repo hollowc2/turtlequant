@@ -540,7 +540,12 @@ class Trader:
         for pos in open_positions:
             try:
                 logger.info("[REPRICE] %s K=%.0f exp=%s", pos.asset.upper(), pos.strike, pos.expiry_iso[:10])
-                if pos.status == "pending_redemption" or datetime.now(UTC) >= pos.expiry:
+                if 0 < pos.token_size < DUST_SHARES and pos.status == "pending_redemption":
+                    if self.redemptions is not None and self.redemptions.has_attempt(pos):
+                        self.settle(pos)  # a redemption is under way: let it finish
+                    else:
+                        self.write_off_dust(pos)
+                elif pos.status == "pending_redemption" or datetime.now(UTC) >= pos.expiry:
                     self.settle(pos)
                 elif 0 < pos.token_size < DUST_SHARES:
                     self.write_off_dust(pos)
@@ -803,10 +808,13 @@ class Trader:
         return result
 
     def write_off_dust(self, pos: Position) -> None:
-        """Close a remainder too small to ever sell, so it stops blocking re-entry.
+        """Close a remainder too small to ever sell or redeem, so it stops blocking re-entry.
 
         Its cost is realised as a loss; the shares stay in the wallet and are
-        ignored. Only state from before close_position wrote dust off needs this.
+        ignored. Open dust only exists in state from before close_position wrote
+        it off. A resolved claim under ``DUST_SHARES`` is written off the same
+        way: redeeming it costs more gas than it pays, and booking its payout
+        without a receipt would break the no-unverified-settlement rule.
         """
         if self.config.dry_run or self.market_has_open_intent(pos.market_id):
             return

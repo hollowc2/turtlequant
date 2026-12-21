@@ -16,6 +16,11 @@ from .history import append_history_once
 from .position_manager import StatePersistenceError
 
 
+def claim_key(pos) -> str:
+    """The ledger and outbox key of one pending claim."""
+    return f"redemption:{pos.market_id}:{pos.token_id}:{pos.opened_at}"
+
+
 class RedemptionLifecycle:
     def __init__(self, state_dir: Path, positions, risk, backend):
         self.state_dir, self.positions, self.risk, self.backend = (
@@ -53,9 +58,18 @@ class RedemptionLifecycle:
                 "INSERT OR REPLACE INTO redemption VALUES (?,?)", (key, json.dumps(row))
             )
 
+    def has_attempt(self, pos) -> bool:
+        """True once any redemption network activity was recorded for the claim.
+
+        Rows are written only when a redemption is prepared, sent, polled or
+        confirmed, so a claim with a row must finish through ``step``, never be
+        written off underneath it.
+        """
+        return self.read(claim_key(pos)) is not None
+
     def step(self, pos, *, execute=False):
         self.project()
-        key = f"redemption:{pos.market_id}:{pos.token_id}:{pos.opened_at}"
+        key = claim_key(pos)
         if key in self.positions.redemption_events:
             return "accounted"
         # Every pass refreshes chain resolution, identity and balances. RPC errors
