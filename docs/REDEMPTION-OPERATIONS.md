@@ -10,11 +10,24 @@ P&L is **$1.879293**, with no open positions. Submission remains disabled.
 No blockchain transaction was signed/submitted or wallet permission changed.
 The shadow bot, VPN and exporters were not restarted.
 
-Release manifest, deployment/validation record, operator scripts and complete
-before/after state archives are retained on Helios under
-`/opt/turtlequant-app/releases/redemption-20261201`. Backups are in
-`backups/redemption-20261201T180831Z`. Restore the baseline image using the
-rollback command below while retaining the reconciled state.
+**Update 2026-12-21: the release archive is gone.**
+`/opt/turtlequant-app/releases/redemption-20261201` was found deleted, at about
+the time the older `turtlequant` images were pruned. Nobody remembers removing it.
+Lost with it:
+- the release manifest and the deployment/validation record;
+- the operator scripts;
+- the complete before/after live-state archives
+  (`backups/redemption-20261201T180831Z`).
+
+They can't be recovered. This document and the live `turtlequant-history.jsonl`
+remain the record of the reconciliation. Live-state backups from 2026-12-06
+onward are in `releases/accounting-20261206/backups` and later releases.
+
+The directory now holds an empty placeholder `compose.live.yml`
+(`services: {}`) and a README. The original override set only the live bot
+image, which every later release sets again. The running live config was checked
+and is identical without it, so the placeholder keeps the saved live Compose
+chains working.
 
 The investigation and rollout procedure below retain the predeployment evidence.
 This replaces the draft REDEMPTION-DESIGN.md and the old two-script procedure.
@@ -309,6 +322,10 @@ rejected and it derived the existing credentials instead. No credential changed.
    and single history event. Record new image ID and post-reconciliation archive.
 
 ## Rollback
+
+Historical: `turtlequant:redemption-20261201` and the images before it were
+pruned by 2026-12-21, so this rollback no longer works as written. For current
+rollbacks, see the newest release's `DEPLOYMENT.md` on Helios.
 
 Stop only the live bot; archive its **current** state/journals before rollback.
 Replay any outbox projections with the new image's reconcile command first.

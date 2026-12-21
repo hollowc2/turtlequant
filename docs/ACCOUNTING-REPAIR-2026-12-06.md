@@ -109,6 +109,11 @@ docker compose -p turtlequant-live \
   up -d --no-build --no-deps turtlequant-bot-live
 ```
 
+Since 2026-12-21, `releases/redemption-20261201/compose.live.yml` is an empty
+placeholder (the original release directory was found deleted; see
+REDEMPTION-OPERATIONS.md), and the images this rollback needs have been pruned.
+Treat this section as historical.
+
 Restore the prior exporter image/mounts, replace only the TurtleQuant generator
 cron line with its saved predecessor, and restore the saved public files. Verify
 health and bot uniqueness. Never delete volumes, roll back unrelated services,
