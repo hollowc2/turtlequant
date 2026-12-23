@@ -62,6 +62,15 @@ fill="live"|"shadow"):
   turtlequant_paired_fill_slippage_gap  — live slippage minus shadow's
   turtlequant_paired_fill_time_gap_sec  — shadow fill time minus live's
 
+Research capture (when RESEARCH_DIR is set, from research/status.json):
+  turtlequant_research_up                    — 1 while status.json is readable
+  turtlequant_research_state{state}          — active collector state
+  turtlequant_research_last_snapshot_age_sec — age of last snapshot or collector start
+  turtlequant_research_completed_snapshots_total
+  turtlequant_research_dropped_snapshots_total
+  turtlequant_research_storage_bytes
+  turtlequant_research_max_bytes
+
 Labels: strategy ("turtlequant" for shadow; $STRATEGY, e.g. "turtlequant-live")
 
 Every state file is opened read-only, including the order-intent SQLite
@@ -114,6 +123,9 @@ INTENTS_FILE = "turtlequant-order-intents.sqlite3"
 # The other bot's state dir, read-only: the live exporter pairs each live fill
 # with shadow's fill on the same market. Unset, nothing is paired.
 PAIR_STATE_DIR = os.environ.get("PAIR_STATE_DIR", "")
+# Independent research collector status, read-only; unset exports no research
+# metrics (so a shadow exporter without the mount does not alert).
+RESEARCH_DIR = os.environ.get("RESEARCH_DIR", "")
 
 # Entry-gate reasons map to a fixed label set; the raw text carries error
 # messages and counts that would otherwise mint a new series per failure.
@@ -714,9 +726,10 @@ class PairedFills:
 
 
 class TurtleQuantCollector:
-    def __init__(self, state_dir: str, pair_state_dir: str = ""):
+    def __init__(self, state_dir: str, pair_state_dir: str = "", research_dir: str = ""):
         self.state_dir = state_dir
         self._paired = PairedFills(pair_state_dir) if pair_state_dir else None
+        self.research_dir = research_dir
         self._reset()
 
     def _reset(self) -> None:
@@ -1111,6 +1124,35 @@ class TurtleQuantCollector:
             "1 when both positions and history files were readable; 0 otherwise",
             labels=["strategy"],
         )
+        research_up_g = GaugeMetricFamily(
+            "turtlequant_research_up",
+            "1 when the research collector status file is readable with a timestamp; 0 otherwise",
+        )
+        research_state_g = GaugeMetricFamily(
+            "turtlequant_research_state",
+            "Current research collector state (1 for the active state)",
+            labels=["state"],
+        )
+        research_last_snapshot_age_g = GaugeMetricFamily(
+            "turtlequant_research_last_snapshot_age_sec",
+            "Seconds since the last completed research snapshot, or since collector start if none",
+        )
+        research_completed_g = GaugeMetricFamily(
+            "turtlequant_research_completed_snapshots_total",
+            "Research snapshots completed by the current collector process",
+        )
+        research_dropped_g = GaugeMetricFamily(
+            "turtlequant_research_dropped_snapshots_total",
+            "Research snapshots dropped by the current collector process",
+        )
+        research_storage_g = GaugeMetricFamily(
+            "turtlequant_research_storage_bytes",
+            "Bytes used in the research store as reported by the collector",
+        )
+        research_max_bytes_g = GaugeMetricFamily(
+            "turtlequant_research_max_bytes",
+            "Configured research store quota in bytes",
+        )
 
         # --- Live vs shadow ---
         scan_outcomes_g = GaugeMetricFamily(
@@ -1316,6 +1358,27 @@ class TurtleQuantCollector:
         log_age = _file_age_sec(os.path.join(self.state_dir, BOT_LOG_FILE))
         if log_age is not None:
             bot_log_age_g.add_metric([strategy], log_age)
+
+        if self.research_dir:
+            status_path = os.path.join(self.research_dir, "status.json")
+            status = _load_json(status_path) if os.path.exists(status_path) else None
+            if isinstance(status, dict) and _parse_ts(status.get("updated_at")) is not None:
+                research_up_g.add_metric([], 1.0)
+                state = str(status.get("state") or "unknown")
+                research_state_g.add_metric([state], 1.0)
+                last = _parse_ts(status.get("last_snapshot_ts")) or _parse_ts(status.get("run_started_at"))
+                if last is not None:
+                    research_last_snapshot_age_g.add_metric([], max(0.0, time.time() - last))
+                for family, key in (
+                    (research_completed_g, "completed_snapshots"),
+                    (research_dropped_g, "dropped_snapshots"),
+                    (research_storage_g, "bytes_used"),
+                    (research_max_bytes_g, "max_bytes"),
+                ):
+                    if status.get(key) is not None:
+                        family.add_metric([], _safe_float(status.get(key)))
+            else:
+                research_up_g.add_metric([], 0.0)
 
         # ---- History file ----
         if history_groups is not None:
@@ -1553,6 +1616,13 @@ class TurtleQuantCollector:
         yield paired_price_gap_g
         yield paired_slippage_gap_g
         yield paired_time_gap_g
+        yield research_up_g
+        yield research_state_g
+        yield research_last_snapshot_age_g
+        yield research_completed_g
+        yield research_dropped_g
+        yield research_storage_g
+        yield research_max_bytes_g
 
 
 def main():
@@ -1560,15 +1630,18 @@ def main():
     parser.add_argument("--state-dir", default=STATE_DIR)
     parser.add_argument("--port", type=int, default=PORT)
     parser.add_argument("--pair-state-dir", default=PAIR_STATE_DIR)
+    parser.add_argument("--research-dir", default=RESEARCH_DIR)
     args = parser.parse_args()
 
-    REGISTRY.register(TurtleQuantCollector(args.state_dir, args.pair_state_dir))
+    REGISTRY.register(TurtleQuantCollector(args.state_dir, args.pair_state_dir, args.research_dir))
 
     server = HTTPServer(("0.0.0.0", args.port), MetricsHandler)
     log.info("TurtleQuant Prometheus exporter listening on :%d", args.port)
     log.info("State dir: %s", args.state_dir)
     if args.pair_state_dir:
         log.info("Pairing fills with: %s", args.pair_state_dir)
+    if args.research_dir:
+        log.info("Research status dir: %s", args.research_dir)
     try:
         server.serve_forever()
     except KeyboardInterrupt:

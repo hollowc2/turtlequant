@@ -12,7 +12,6 @@ changes and history events.
 
 from __future__ import annotations
 
-import hashlib
 import logging
 import time
 from collections.abc import Callable, Iterable
@@ -30,7 +29,6 @@ from turtlequant.clob_execution import (
     OrderBook,
     estimate_buy_fill,
 )
-from turtlequant.barrier_research import forward_touch_probability
 from turtlequant.data.binance import ASSET_TO_SYMBOL, fetch_latest_closes
 from turtlequant.history import append_history
 from turtlequant.market_parser import (
@@ -41,6 +39,14 @@ from turtlequant.market_parser import (
     strikes_are_plausible,
 )
 from turtlequant.market_scanner import ActiveMarket, MarketScanner
+from turtlequant.market_snapshot import (
+    Pricing,
+    build_mark_snapshot,
+    mark_row,
+    price_market,
+    range_legs,
+    raw_smiles,
+)
 from turtlequant.order_intents import OrderIntentLedger
 from turtlequant.order_reconciliation import (
     ReconciliationError,
@@ -85,35 +91,6 @@ MIN_ORDER_SHARE_BUFFER = 1.05
 # snapshot and rarely changes. Persisted snapshots carry it at most this often
 # per market (and whenever it changes); every row keeps its SHA-256.
 MARKS_DESCRIPTION_INTERVAL_SECS = 24 * 3600
-
-
-@dataclass(frozen=True)
-class Pricing:
-    """One market's model probability plus the inputs behind it."""
-
-    prob: float  # the active pricing model's probability
-    sigma: float
-    vol_source: str
-    legacy_prob: float
-    smile_prob: float | None = None
-    forward: float | None = None
-    dsigma_dk: float | None = None
-    # RANGE: the P(S_T > K1) and P(S_T > K2) legs this was built from.
-    legs: tuple[Pricing, Pricing] | None = None
-    legacy_sigma: float | None = None
-    smile_sigma: float | None = None
-    valued_at: datetime | None = None
-
-
-def range_legs(params: MarketParams) -> tuple[MarketParams, MarketParams]:
-    """The two "above" markets whose difference is a range: P(S_T > K1) - P(S_T > K2)."""
-    assert params.upper_strike is not None
-    above = replace(params, option_type=OptionType.EUROPEAN, upper_strike=None)
-    return above, replace(above, strike=params.upper_strike)
-
-
-def _clamp_prob(p: float) -> float:
-    return max(1e-6, min(1.0 - 1e-6, p))
 
 
 @dataclass(frozen=True)
@@ -427,42 +404,7 @@ class Trader:
 
     def price(self, params: MarketParams, spot: float) -> Pricing:
         """Price a market under the configured model; the other is kept for diagnostics."""
-        if params.option_type == OptionType.RANGE:
-            return self._price_range(params, spot)
-        vs = self.vol_surfaces[params.asset]
-        sigma = vs.get_iv(spot, params.strike, params.expiry)
-        source = vs.last_source
-        valued_at = datetime.now(UTC)
-        legacy = compute_probability(params, spot, sigma, as_of=valued_at)
-        smile = vs.smile(spot, params.strike, params.expiry) if source == "deribit" else None
-        if smile is None:
-            if self.config.pricing_model == "smile" and source == "deribit":
-                source = "smile_unavailable"
-            return Pricing(legacy, sigma, source, legacy, legacy_sigma=sigma, valued_at=valued_at)
-        s_sigma, slope, forward = smile
-        smile_prob = smile_probability(params, spot, forward, s_sigma, slope, as_of=valued_at)
-        evidence = dict(legacy_sigma=sigma, smile_sigma=s_sigma, valued_at=valued_at)
-        if self.config.pricing_model == "smile":
-            return Pricing(smile_prob, s_sigma, source, legacy, smile_prob, forward, slope, **evidence)
-        return Pricing(legacy, sigma, source, legacy, smile_prob, forward, slope, **evidence)
-
-    def _price_range(self, params: MarketParams, spot: float) -> Pricing:
-        """P(K1 <= S_T < K2) = P(S_T > K1) - P(S_T > K2), each leg at its own strike's IV and skew.
-
-        A tie at a bracket edge resolves to the higher bracket; under a
-        continuous S_T it has probability zero, so ">" and ">=" price alike.
-        """
-        lo, hi = (self.price(leg, spot) for leg in range_legs(params))
-        legacy = _clamp_prob(lo.legacy_prob - hi.legacy_prob)
-        smile = (
-            None if lo.smile_prob is None or hi.smile_prob is None
-            else _clamp_prob(lo.smile_prob - hi.smile_prob)
-        )
-        # The weaker leg's vol source gates entries for the whole range.
-        source = lo.vol_source if lo.vol_source != "deribit" else hi.vol_source
-        if self.config.pricing_model == "smile" and smile is not None:
-            return Pricing(smile, lo.sigma, source, legacy, smile, lo.forward, None, legs=(lo, hi))
-        return Pricing(legacy, lo.sigma, source, legacy, smile, lo.forward, None, legs=(lo, hi))
+        return price_market(params, spot, self.vol_surfaces[params.asset], self.config.pricing_model)
 
     def dollar_delta_per_share(self, params: MarketParams, spot: float, pricing: Pricing) -> float:
         """dp/dS * S for one YES share under the active model (±1% spot bump, sticky strike)."""
@@ -897,21 +839,17 @@ class Trader:
 
         if self._marks:
             self._last_marks_at = time.time()
-            snapshot = {
-                    "event": "market_marks",
-                    # 3: contract.description_sha256 on every row; the description
-                    # text itself only per MARKS_DESCRIPTION_INTERVAL_SECS.
-                    "schema_version": 3,
-                    "ts": _now_iso(),
-                    "pricing_model": self.config.pricing_model,
-                    "spots": {a: spots.get(a) for a in self.config.assets},
-                    "rows": self._marks,
-                    "entry_window_hours": [self.config.min_entry_hours, self.config.max_entry_hours],
-                    "entry_threshold": self.config.entry_threshold,
-                    "sides": self.config.sides,
-                    "model_consensus": self.config.model_consensus,
-                    "market_data_at": market_data_at.isoformat() if market_data_at else None,
-                }
+            snapshot = build_mark_snapshot(
+                rows=self._marks,
+                pricing_model=self.config.pricing_model,
+                spots=spots,
+                assets=self.config.assets,
+                entry_window_hours=(self.config.min_entry_hours, self.config.max_entry_hours),
+                entry_threshold=self.config.entry_threshold,
+                sides=self.config.sides,
+                model_consensus=self.config.model_consensus,
+                market_data_at=market_data_at,
+            )
             self.record({**snapshot, "rows": [self._persisted_mark_row(row) for row in self._marks]})
             if self.research_submit is not None:  # research reads every row's full contract
                 try:
@@ -937,13 +875,7 @@ class Trader:
 
     def _raw_smiles(self) -> dict[str, object]:
         """Each asset's raw Deribit smile, or why it is missing; never raises."""
-        smiles: dict[str, object] = {}
-        for asset, vs in self.vol_surfaces.items():
-            try:
-                smiles[asset] = vs.raw_smile() or {"status": "unavailable"}
-            except Exception as exc:
-                smiles[asset] = {"status": "error", "error_type": type(exc).__name__}
-        return smiles
+        return raw_smiles(self.vol_surfaces)
 
     def _persisted_mark_row(self, row: dict[str, object]) -> dict[str, object]:
         """``row`` as written to the marks file: its description only when due."""
@@ -989,7 +921,7 @@ class Trader:
         _inc(stats, "vol_sources", pricing.vol_source)
         model_prob = pricing.prob
         if self._marks is not None:
-            self._marks.append(_mark_row(market, params, pricing, spot))
+            self._marks.append(mark_row(market, params, pricing, spot))
 
         pos = self.positions.get_position(market.market_id)
         if pos is not None:
@@ -1348,66 +1280,6 @@ class Trader:
         self.record(open_event)
         self.notify_entry(pos, model_prob=model_prob, bid=book.best_bid, ask=book.best_ask, sigma=sigma)
         return result
-
-
-def _mark_row(market: ActiveMarket, params: MarketParams, pricing: Pricing, spot: float) -> dict[str, object]:
-    """Compact per-market snapshot row (short keys: one snapshot holds ~300 rows)."""
-
-    def r(value: float | None) -> float | None:
-        return None if value is None else round(value, 5)
-
-    row: dict[str, object] = {
-        "id": market.market_id,
-        "a": params.asset,
-        "t": params.option_type.value,
-        "k": params.strike,
-        "exp": params.expiry.isoformat(),
-        "bid": r(market.bid),
-        "ask": r(market.ask),
-        "pl": r(pricing.legacy_prob),
-        "ps": r(pricing.smile_prob),
-        "v": r(pricing.sigma),
-        "src": pricing.vol_source,
-        "spot": spot,
-        "spot_source": "bot_spot_feed_not_resolution_evidence",
-        "valued_at": pricing.valued_at.isoformat() if pricing.valued_at else None,
-        "sigma_legacy": pricing.legacy_sigma,
-        "sigma_smile": pricing.smile_sigma,
-        "forward": pricing.forward,
-        "dsigma_dk": pricing.dsigma_dk,
-        "p_legacy_full": pricing.legacy_prob,
-        "p_smile_full": pricing.smile_prob,
-        "candidate_id": "forward_flat_touch_v1",
-        "candidate_p_yes": None,
-        "condition_id": market.condition_id,
-        "yes_token_id": market.yes_token_id,
-        "no_token_id": market.no_token_id,
-        "contract": {k: market.raw.get(k) for k in (
-            "question", "description", "createdAt", "startDate", "endDate", "resolutionSource", "slug",
-        )},
-    }
-    row["contract"]["question"] = market.question
-    description = row["contract"].get("description")
-    if isinstance(description, str) and description:
-        row["contract"]["description_sha256"] = hashlib.sha256(description.encode()).hexdigest()
-    if (params.option_type in (OptionType.BARRIER, OptionType.BARRIER_DOWN)
-            and pricing.forward is not None and pricing.smile_sigma is not None and pricing.valued_at is not None):
-        try:
-            row["candidate_p_yes"] = forward_touch_probability(
-                params, spot, pricing.forward, pricing.smile_sigma, as_of=pricing.valued_at,
-            )
-        except (ValueError, OverflowError) as exc:
-            row["candidate_error"] = type(exc).__name__  # diagnostics never change entry eligibility
-    if pricing.legs is not None:
-        row["pricing_legs"] = [
-            {"sigma_legacy": leg.legacy_sigma, "sigma_smile": leg.smile_sigma,
-             "forward": leg.forward, "dsigma_dk": leg.dsigma_dk,
-             "valued_at": leg.valued_at.isoformat() if leg.valued_at else None}
-            for leg in pricing.legs
-        ]
-    if params.upper_strike is not None:
-        row["k2"] = params.upper_strike
-    return row
 
 
 def _position_params(pos: Position) -> MarketParams:

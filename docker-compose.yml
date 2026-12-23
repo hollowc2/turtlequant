@@ -69,8 +69,12 @@ services:
       SIDES: "yes,no"
       # Hold to resolution unless the bid, net of fee, beats the model.
       EXIT_RULE: "ev"
-      # Read-only paired model evidence. Separate public-data worker; no orders.
-      RESEARCH_CAPTURE: "true"
+      # Research capture runs in the independent collector service
+      # (docker-compose.research.yml). Keep the shadow bot's worker off so two
+      # processes never write /opt/turtlequant/state/research at once; the
+      # research store also enforces a single-writer lock. Enable only when
+      # testing capture against a separate STATE_DIR.
+      RESEARCH_CAPTURE: "false"
       # Marks grew to ~65 MB/day with the wider universe, so the default 4
       # backups kept only ~5 days: too short for any 7-90 day market entered
       # under MIN_ENTRY_HOURS to resolve inside the window evaluate_models.py

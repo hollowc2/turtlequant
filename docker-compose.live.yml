@@ -84,7 +84,8 @@ services:
       # Hard cap on any single buy, whatever Kelly and NAV say; also the
       # per-market cap at 10% of a $100 wallet.
       MAX_ORDER_USD: "10.0"
-      # Research capture is shadow-only; shadow already collects it.
+      # Research capture runs in its own independent service
+      # (docker-compose.research.yml), not in either trading bot.
       RESEARCH_CAPTURE: "false"
       # Wallet and CLOB API secrets are passed to the live bot only, and only
       # under their POLYMARKET_* names. The shared .env also holds other bots'
@@ -116,9 +117,13 @@ services:
       # on the same market (the dashboard's Live vs Shadow row). It holds no
       # secrets, and the exporter never writes either state dir.
       - /opt/turtlequant/state:/opt/turtlequant/shadow-state:ro
+      # Independent research collector status, read-only, for health and
+      # freshness metrics; the collector owns the only writable mount.
+      - /opt/turtlequant/state/research:/opt/turtlequant/research:ro
     environment:
       STRATEGY: "turtlequant-live"
       PAIR_STATE_DIR: "/opt/turtlequant/shadow-state"
+      RESEARCH_DIR: "/opt/turtlequant/research"
 
 networks:
   monitoring_net:

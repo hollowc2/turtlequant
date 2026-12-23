@@ -33,6 +33,16 @@ def test_dashboard_keeps_its_uid_and_documented_rows():
     assert "Phase 1 Shadow Soak" in rows
 
 
+def test_dashboard_defaults_to_live_strategy():
+    strategy = next(
+        variable for variable in DASHBOARD["templating"]["list"] if variable["name"] == "strategy"
+    )
+    assert strategy["current"]["value"] == "turtlequant-live"
+    assert [option["value"] for option in strategy["options"] if option.get("selected")] == [
+        "turtlequant-live"
+    ]
+
+
 def test_panel_ids_are_unique_and_rows_do_not_overlap():
     panels = list(_panels(DASHBOARD["panels"]))
     ids = [panel["id"] for panel in panels]

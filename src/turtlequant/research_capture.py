@@ -6,6 +6,7 @@ called. Missing data, sampling and failures are explicit evidence fields.
 """
 from __future__ import annotations
 
+import fcntl
 import gzip
 import hashlib
 import json
@@ -184,37 +185,77 @@ def write_gzip(path: Path, value: dict) -> None:
     temp.replace(path)
 
 
+def _acquire_writer_lock(directory: Path):
+    """Hold the research store's single-writer lock for the process lifetime."""
+    handle = (directory / ".writer.lock").open("a")
+    try:
+        fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        handle.close()
+        raise RuntimeError("research store is in use by another writer") from None
+    return handle
+
+
 class ResearchCapture:
     """Worker accepts snapshots without waiting for network or touching trading state."""
     def __init__(self, state_dir: Path, *, max_books=20, max_bytes=2*1024**3):
         self.directory = state_dir / "research"
         self.directory.mkdir(parents=True,exist_ok=True)
+        self._writer_lock = _acquire_writer_lock(self.directory)
         self.max_books, self.max_bytes = max_books, max_bytes
         self.pending = queue.Queue(maxsize=1)
         self.dropped = 0
         self.completed = 0
         self.book_cursor = 0
+        self._last_success = self._load_last_success()
+        self._last_bytes_used = self._bytes_used()
         self.run_started_at = datetime.now(UTC).isoformat()
         source_dir = Path(__file__).resolve().parent
         self.code_hashes = {name:hashlib.sha256((source_dir/name).read_bytes()).hexdigest() for name in (
-            "research_capture.py","trader.py","probability_engine.py","barrier_research.py","vol_surface.py",
+            "research_capture.py","trader.py","market_snapshot.py","probability_engine.py","barrier_research.py","vol_surface.py",
         )}
         self.thread = threading.Thread(target=self._run, name="research-capture",daemon=True)
         self.thread.start()
 
-    def submit(self, snapshot: dict) -> None:
+    def submit(self, snapshot: dict) -> bool:
         try:
             # Snapshot rows are never mutated after scan. The worker makes a
             # deep copy before enrichment; submit itself does no I/O.
             self.pending.put_nowait(snapshot)
+            return True
         except queue.Full:
             self.dropped += 1
             log.warning("Research queue full; snapshot dropped (%d total)",self.dropped)
+            return False
+
+    def _bytes_used(self) -> int:
+        return sum(p.stat().st_size for p in self.directory.iterdir() if p.is_file())
+
+    def _load_last_success(self) -> dict[str, object]:
+        """Keep the last completed snapshot across collector restarts."""
+        try:
+            status = json.loads((self.directory / "status.json").read_text())
+        except (OSError, ValueError):
+            return {}
+        if not isinstance(status, dict) or not status.get("last_snapshot_ts"):
+            return {}
+        return {key: status[key] for key in (
+            "last_snapshot_ts", "last_file", "last_book_sampling", "minute_backfill",
+        ) if key in status}
 
     def write_status(self, **fields) -> None:
+        if "last_snapshot_ts" in fields:
+            self._last_success = {key: fields[key] for key in (
+                "last_snapshot_ts", "last_file", "last_book_sampling", "minute_backfill",
+            ) if key in fields}
+        if fields.get("bytes_used") is not None:
+            self._last_bytes_used = fields["bytes_used"]
         status = {"schema_version":1,"updated_at":datetime.now(UTC).isoformat(),
                   "run_started_at":self.run_started_at,
-                  "completed_snapshots":self.completed,"dropped_snapshots":self.dropped,**fields}
+                  "completed_snapshots":self.completed,"dropped_snapshots":self.dropped,
+                  **getattr(self, "_last_success", {}),
+                  "bytes_used":getattr(self, "_last_bytes_used", 0),
+                  "max_bytes":self.max_bytes,**fields}
         temp = self.directory / "status.tmp"
         temp.write_text(json.dumps(status,indent=2)+"\n")
         temp.replace(self.directory / "status.json")
@@ -276,12 +317,12 @@ class ResearchCapture:
         while True:
             snapshot = self.pending.get()
             try:
-                used = sum(p.stat().st_size for p in self.directory.iterdir() if p.is_file())
+                used = self._bytes_used()
                 if used>=self.max_bytes or shutil.disk_usage(self.directory).free < 1024**3:
                     self.dropped += 1
                     self.write_status(state="storage_limit",bytes_used=used)
                     continue
-                self.write_status(state="capturing",snapshot_ts=snapshot["ts"])
+                self.write_status(state="capturing",snapshot_ts=snapshot["ts"],bytes_used=used)
                 if reader is None:
                     reader = ExecutionClient(mode="shadow")  # public data only, never wallet keys
                 if minutes is None:
@@ -293,7 +334,8 @@ class ResearchCapture:
                 write_gzip(path,result)
                 self.completed += 1
                 self.write_status(state="collecting",last_snapshot_ts=snapshot["ts"],last_file=path.name,
-                                  last_book_sampling=result["book_sampling"],minute_backfill=result["minute_backfill"])
+                                  last_book_sampling=result["book_sampling"],minute_backfill=result["minute_backfill"],
+                                  bytes_used=self._bytes_used())
             except Exception as exc:
                 self.dropped += 1
                 log.warning("Research capture failed: %s",exc)
