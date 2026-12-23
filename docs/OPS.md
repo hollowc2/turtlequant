@@ -68,19 +68,21 @@ The exporter is built from the same lockfile as the bot. It mounts only `src/` a
 | Component | Details |
 |-----------|---------|
 | Grafana dashboard | `grafana/dashboards/turtlequant.json`, provisioned by `/opt/monitoring` (provider `turtlequant`) |
-| Prometheus scrape | Job `turtlequant` → `turtlequant-grafana-exporter:8004` on `monitoring_net` |
+| Prometheus scrape | Job `turtlequant-live` → `turtlequant-grafana-exporter-live:8004` on `monitoring_net`; shadow job `turtlequant` removed 2026-12-23 |
 | Alert rules | `/opt/monitoring/prometheus-alerts/turtlequant.yml` (repo copy: `monitoring/prometheus-alerts.yml`) |
 | Notifications | Alertmanager in `/opt/monitoring` sends TurtleQuant alerts only to the Discord errors (infra) channel, never the trade channel. Shadow-soak alerts appear only in Prometheus and Grafana |
 
 Research capture runs in its own Compose project, `docker-compose.research.yml`
-(`turtlequant-research-collector`), independent of live and shadow. The live
-exporter reads `/opt/turtlequant/state/research/status.json` read-only and
-exports `turtlequant_research_*` health/freshness/quota metrics. See
-[RESEARCH-COLLECTOR.md](RESEARCH-COLLECTOR.md) for the staged Helios migration
-and rollback. When shadow is intentionally stopped, stop its exporter and remove
-the shadow `turtlequant` Prometheus scrape job; live (`turtlequant-live`) and
-research alerts keep working. The Phase 1 Shadow Soak row and shadow-soak rules
-watch shadow only and are empty when shadow is stopped.
+(`turtlequant-research-collector`), independent of live and shadow. It was
+deployed on Helios on 2026-12-23 from
+`/opt/turtlequant-app/releases/research-collector-20261223`; shadow was stopped
+and its `turtlequant` Prometheus scrape job removed. The live exporter reads
+`/opt/turtlequant/state/research/status.json` read-only and exports
+`turtlequant_research_*` health/freshness/quota metrics. See
+[RESEARCH-COLLECTOR.md](RESEARCH-COLLECTOR.md) for the exact production
+rollback and remaining dependencies. Live (`turtlequant-live`) and research
+alerts keep working while shadow is stopped; the Phase 1 Shadow Soak row and
+shadow-soak rules watch shadow only and are empty when shadow is stopped.
 
 ### Discord messages and errors
 
@@ -470,11 +472,15 @@ docker compose -f docker-compose.live.yml up -d --build
 
 The live bot and live exporter extend their shadow services, so they share the image, init, logging and healthchecks. Live changes only its state, wallet secrets, `STARTING_NAV` (100) and metrics label. `STARTING_NAV` applies only at the first start in an empty `live-state`: the bot then writes the positions file, and NAV comes from it afterwards. The research collector is its own Compose project (`docker-compose.research.yml`), not a live service.
 
-Since December 1 the live exporter does not run the host checkout's code. The override
-`releases/grafana-adjustments-20261201/compose.live.yml` mounts that release's frozen
-`src/` and `scripts/` instead, so it applies `pnl_adjustment` corrections to per-trade
-stats. Recreating the exporter without that override reverts it to the checkout. The
-release's `DEPLOYMENT.md` has the exact command. The shadow exporter still runs the checkout.
+The live exporter does not run the host checkout's code. Its active chain is the
+`pending-dust-20261221` live overrides plus
+`/opt/turtlequant-app/releases/research-collector-20261223/compose.live-exporter.yml`
+(recorded in `releases/research-collector-20261223/compose-live-exporter-args.txt`).
+That mounts the `research-collector-20261223` release `src/` and `scripts/` — preserving the
+December 21 accounting fixes — and adds the read-only research mount and `RESEARCH_DIR`.
+Recreating the exporter from the `pending-dust-20261221` chain alone keeps trading/accounting
+code but removes research metrics. The shadow exporter is stopped with shadow; continuous
+shadow research was retired on 2026-12-23.
 
 The live exporter reads shadow's history (`PAIR_STATE_DIR`) only to pair each live fill with shadow's for the **Live vs Shadow** row. It gets no wallet secrets and never calls the wallet. The wallet balance it exports is the one the live bot reads once per scan and saves in `turtlequant-risk.json`. If a read fails, the last good balance stays and `turtlequant_wallet_balance_age_sec` grows. When shadow is stopped, pairing still returns the live side and shows live-only columns; the exporter does not fail if shadow history is absent. The live exporter also reads research `status.json` read-only for collector health/freshness metrics.
 

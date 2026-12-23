@@ -9,8 +9,10 @@ validation and rollback. The trading candidate remains offline-only.
 
 Production research capture now belongs to the independent collector service
 in `docker-compose.research.yml` (`scripts/research_collector.py`), not to the
-shadow bot. See `docs/RESEARCH-COLLECTOR.md` for the architecture, Helios
-staged migration/rollback and remaining dependencies. It reuses the same
+shadow bot. It was deployed on Helios on 2026-12-23 21:45 UTC from release
+`/opt/turtlequant-app/releases/research-collector-20261223`; see
+`docs/RESEARCH-COLLECTOR.md` for the architecture, exact production
+rollback and remaining dependencies. It reuses the same
 `MarketScanner`, `VolSurface`, pricing/mark-row code
 (`src/turtlequant/market_snapshot.py`) and `ResearchCapture` worker, without a
 trading loop, positions, portfolio management, wallet secrets, order execution

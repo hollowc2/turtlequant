@@ -209,7 +209,11 @@ The live exporter also exports research collector health and freshness
 
 Shadow is on demand now. When testing a change, run a shadow soak and review the
 **Phase 1 Shadow Soak** row in Grafana and the Prometheus alerts. Production
-research capture continues through the collector while shadow is stopped.
+research capture continues through the collector while shadow is stopped. It was
+deployed on Helios on 2026-12-23 from release
+`/opt/turtlequant-app/releases/research-collector-20261223`; see
+[docs/RESEARCH-COLLECTOR.md](docs/RESEARCH-COLLECTOR.md) for deployment evidence
+and the exact production rollback.
 
 ---
 
