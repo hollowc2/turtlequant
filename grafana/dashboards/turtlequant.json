@@ -1,7 +1,7 @@
 {
   "uid": "turtlequant-monitor",
   "title": "TurtleQuant",
-  "description": "TurtleQuant Polymarket digital-option bot: status, equity, open positions, trade performance and shadow-soak quality.",
+  "description": "TurtleQuant Polymarket digital-option bot: status, equity, open positions, trade performance and scan quality.",
   "tags": [
     "turtlequant",
     "trading",
@@ -43,7 +43,7 @@
         "name": "strategy",
         "label": "Strategy",
         "type": "custom",
-        "query": "Live : turtlequant-live,Shadow : turtlequant",
+        "query": "Live : turtlequant-live",
         "multi": false,
         "includeAll": false,
         "hide": 0,
@@ -57,11 +57,6 @@
             "text": "Live",
             "value": "turtlequant-live",
             "selected": true
-          },
-          {
-            "text": "Shadow",
-            "value": "turtlequant",
-            "selected": false
           }
         ]
       },
@@ -2351,7 +2346,7 @@
         "w": 24,
         "h": 8
       },
-      "description": "The 20 most recent live fills, each beside shadow's fill on the same market and side within 24h (blank shadow columns: shadow has no such fill). Prices are in the bought token's terms. Price gap is live entry minus shadow's; slippage gap is live's fill-minus-mid minus shadow's, which leaves out market moves between the two fills. Positive gaps mean live paid more. Size is over each bot's realized NAV at entry.",
+      "description": "The 20 most recent live fills, each beside shadow's fill on the same market and side within 24h (blank shadow columns: no matching shadow fill; shadow history is frozen at 2026-12-23). Prices are in the bought token's terms. Price gap is live entry minus shadow's; slippage gap is live's fill-minus-mid minus shadow's, which leaves out market moves between the two fills. Positive gaps mean live paid more. Size is over each bot's realized NAV at entry.",
       "options": {
         "showHeader": true,
         "cellHeight": "sm",
@@ -5332,7 +5327,7 @@
     {
       "id": 48,
       "type": "row",
-      "title": "Phase 1 Shadow Soak",
+      "title": "Scan Quality",
       "collapsed": false,
       "gridPos": {
         "x": 0,
@@ -5345,7 +5340,7 @@
     {
       "id": 49,
       "type": "stat",
-      "title": "Shadow Quotes / 10m",
+      "title": "Candidate Quotes / 10m",
       "datasource": {
         "type": "prometheus",
         "uid": "prometheus"
@@ -5535,7 +5530,7 @@
           "instant": true
         }
       ],
-      "description": "Share of recent shadow quotes where paying the ask wiped out the mid edge. Alert above 25%."
+      "description": "Share of recent candidate quotes where paying the ask wiped out the mid edge. High values mean the ask is consuming most modeled edge."
     },
     {
       "id": 52,
@@ -5602,7 +5597,7 @@
           "instant": true
         }
       ],
-      "description": "Alert below 75%."
+      "description": "Share of discovered markets parsed into tradable contracts. Low values mean parser misses."
     },
     {
       "id": 53,
@@ -5670,7 +5665,7 @@
           "instant": true
         }
       ],
-      "description": "Alert above 20%."
+      "description": "Share of quote events using a synthetic fallback book. No mode fills on a synthetic book."
     },
     {
       "id": 54,
@@ -5738,12 +5733,12 @@
           "instant": true
         }
       ],
-      "description": "Alert above 30%."
+      "description": "Share of volatility lookups falling back from Deribit IV to realized volatility."
     },
     {
       "id": 55,
       "type": "timeseries",
-      "title": "Shadow Quotes per Hour",
+      "title": "Candidate Quotes per Hour",
       "datasource": {
         "type": "prometheus",
         "uid": "prometheus"
