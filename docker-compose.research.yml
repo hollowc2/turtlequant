@@ -2,8 +2,8 @@
 #
 #   docker compose -f docker-compose.research.yml up -d --build
 #
-# Its own project name and container name keep it untouched when shadow or live
-# is stopped/recreated. It mounts only the existing research store, so it holds
+# Its own project name and container name keep it untouched when live is
+# stopped/recreated. It mounts only the existing research store, so it holds
 # no trading state or wallet/webhook secrets. The research store's lock rejects
 # a second writer.
 name: turtlequant-research

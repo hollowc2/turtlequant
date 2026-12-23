@@ -1,18 +1,28 @@
-# Live trading, run as its own Compose project beside the shadow bot:
+# Live trading: the single funded bot, run as its own Compose project.
 #
 #   docker compose -f docker-compose.live.yml up -d --build
-#
-# Use this file alone, never as an override on docker-compose.yml. Its own
-# project name and container names leave the shadow containers untouched, so
-# shadow keeps running as the comparison for live fills. Each service extends
-# its shadow counterpart (init, logging, healthcheck) and changes only what
-# live needs: its own state, the wallet secrets and its own metrics label.
 #
 # The live bot's traffic, and only its, leaves through a Portugal or Austria VPN (the
 # turtlequant-vpn container below). Polymarket rejects order placement from
 # helios's own address (Paris, FR); reads such as books and balances still work.
-# Shadow and the other bots on helios keep the host's connection.
+# The research collector is a separate project (docker-compose.research.yml).
 name: turtlequant-live
+
+x-bot-common: &bot-common
+  # One image, built from uv.lock, for the bot and the exporter.
+  image: turtlequant:local
+  build:
+    context: .
+    dockerfile: Dockerfile
+  restart: unless-stopped
+  # Run tini as PID 1 so exited children are reaped. Python as PID 1 never
+  # reaps, so every timed-out healthcheck was left behind as a zombie.
+  init: true
+  logging:
+    driver: "json-file"
+    options:
+      max-size: "10m"
+      max-file: "5"
 
 services:
   # Private Internet Access over OpenVPN. Gluetun's firewall allows nothing out
@@ -52,10 +62,9 @@ services:
       UPDATER_PERIOD: "360h"
       TZ: "UTC"
 
+  # TurtleQuant — digital option pricing on longer-dated Polymarket crypto markets.
   turtlequant-bot-live:
-    extends:
-      file: docker-compose.yml
-      service: turtlequant-bot
+    <<: *bot-common
     container_name: turtlequant-bot-live
     # The bot exits non-zero on purpose when live trading must not start (no
     # MAX_ORDER_USD, or an unreconciled order intent). Retry a few times for
@@ -74,19 +83,57 @@ services:
       - "--asset"
       - "btc,eth"
     volumes:
-      # Same container path as shadow's state mount, so this replaces it.
       - /opt/turtlequant/state/live-state:/app/state
+      - /opt/turtlequant/data:/app/data
+      - /opt/monitoring/alertmanager/secrets/turtlequant-webhook:/run/secrets/discord-webhook:ro
     environment:
-      # Size from the wallet's funding, not shadow's $1,000 paper NAV. Used
-      # only on the first start in an empty live-state, which writes the
-      # positions file.
+      ASSET: "btc,eth"
+      # Size from the wallet's funding, not a paper NAV. Used only on the first
+      # start in an empty live-state, which writes the positions file.
       STARTING_NAV: "100.0"
       # Hard cap on any single buy, whatever Kelly and NAV say; also the
       # per-market cap at 10% of a $100 wallet.
       MAX_ORDER_USD: "10.0"
+      ENTRY_THRESHOLD: "0.05"
+      KELLY_FRACTION: "0.25"
+      STATE_DIR: "/app/state"
+      LOG_FILE: "/app/state/turtlequant-bot.log"
+      DERIBIT_CLIENT_ID: "${DERIBIT_CLIENT_ID:-}"
+      DERIBIT_CLIENT_SECRET: "${DERIBIT_CLIENT_SECRET:-}"
+      DISCORD_TRADES: "${DISCORD_TRADES:-all}"
+      DISCORD_CHART_INTERVAL: "${DISCORD_CHART_INTERVAL:-1h}"
+      # A share of NAV. Polymarket's 5-share minimum does not shrink with NAV,
+      # so at $100 a 20% cap ($20 of delta) left only ~$1.20 on a
+      # near-the-money BTC barrier, below the ~$2.90 minimum order. A long-only
+      # buy loses at most its stake, which MAX_ORDER_USD and the per-market cap
+      # already bound.
+      MAX_ASSET_DELTA_PCT: "0.60"
+      # The legacy model prices <3-day barrier markets 5-7pp above the market
+      # mid (marks 2026-09-25/26), so enter nothing resolving within a week.
+      # Those markets are still marked for scripts/evaluate_models.py.
+      MIN_ENTRY_HOURS: "168"
+      # Nor anything resolving beyond 90 days: Kelly ignores holding time, so a
+      # 5pp edge over a year earns ~5%/yr while tying up the exposure cap, and
+      # no far-dated marks have resolved to validate the model out there.
+      MAX_ENTRY_HOURS: "2160"
+      # Price, mark and exit on the smile model: on resolved marks through
+      # 2026-10-03 it beats the market mid on Brier (0.0177 vs 0.0185) while
+      # legacy does not (0.0196). Entries still need legacy to agree.
+      PRICING_MODEL: "smile"
+      MODEL_CONSENSUS: "true"
+      # Smile's NO-side edge trades are the only net-positive bucket in
+      # scripts/evaluate_models.py (+0.047/share over 64 trades).
+      SIDES: "yes,no"
+      # Hold to resolution unless the bid, net of fee, beats the model.
+      EXIT_RULE: "ev"
       # Research capture runs in its own independent service
-      # (docker-compose.research.yml), not in either trading bot.
+      # (docker-compose.research.yml), not in the trading bot.
       RESEARCH_CAPTURE: "false"
+      # Marks grew to ~65 MB/day with the wider universe, so the default 4
+      # backups kept only ~5 days: too short for any 7-90 day market entered
+      # under MIN_ENTRY_HOURS to resolve inside the window evaluate_models.py
+      # reads. 60 backups is ~2 months and ~4 GB.
+      MARKS_BACKUP_COUNT: "60"
       # Wallet and CLOB API secrets are passed to the live bot only, and only
       # under their POLYMARKET_* names. The shared .env also holds other bots'
       # PRIVATE_KEY / CLOB_API_*; passing those aliases would let live sign
@@ -101,29 +148,52 @@ services:
       # refuses to start rather than sign for the EOA.
       POLYMARKET_SIGNATURE_TYPE: "${POLYMARKET_SIGNATURE_TYPE:-3}"
       POLYMARKET_FUNDER: "${POLYMARKET_FUNDER:-}"
+    healthcheck:
+      # Log written within 180s. Healthchecks use the shell, not python: a
+      # python start costs ~50x the CPU and timed out on a starved host.
+      test: ["CMD-SHELL", "find \"$${LOG_FILE:-/app/state/turtlequant-bot.log}\" -mmin -3 | grep -q ."]
+      interval: 60s
+      timeout: 10s
+      retries: 3
+      start_period: 120s
 
+  # Prometheus metrics exporter — reads TurtleQuant JSON state files.
+  # Only src/ and scripts/ are mounted (read-only) so the checkout's .env
+  # never reaches this container.
   turtlequant-grafana-exporter-live:
-    extends:
-      file: docker-compose.yml
-      service: turtlequant-grafana-exporter
+    <<: *bot-common
     container_name: turtlequant-grafana-exporter-live
-    # Shadow's exporter holds host port 8004; Prometheus scrapes this one by
-    # container name on monitoring_net (job "turtlequant-live").
-    ports: !override
-      - "127.0.0.1:8005:8004"
+    command: ["python", "scripts/grafana_exporter.py"]
     volumes:
       - /opt/turtlequant/state/live-state:/opt/turtlequant/state:ro
-      # Shadow's state, read-only, to pair each live fill with shadow's fill
-      # on the same market (the dashboard's Live vs Shadow row). It holds no
-      # secrets, and the exporter never writes either state dir.
+      - ./src:/app/src:ro
+      - ./scripts:/app/scripts:ro
+      # Historical shadow state, read-only, to pair each live fill with shadow's
+      # fill on the same market (the dashboard's Live vs Shadow row). It holds
+      # no secrets, and the exporter never writes either state dir.
       - /opt/turtlequant/state:/opt/turtlequant/shadow-state:ro
       # Independent research collector status, read-only, for health and
       # freshness metrics; the collector owns the only writable mount.
       - /opt/turtlequant/state/research:/opt/turtlequant/research:ro
+    ports:
+      - "127.0.0.1:8005:8004"
+    networks:
+      - monitoring_net
     environment:
       STRATEGY: "turtlequant-live"
+      EXPORTER_PORT: "8004"
+      STATE_DIR: "/opt/turtlequant/state"
       PAIR_STATE_DIR: "/opt/turtlequant/shadow-state"
       RESEARCH_DIR: "/opt/turtlequant/research"
+    healthcheck:
+      # /metrics answers 200. Prometheus already scrapes every 15s, so check
+      # once a minute with bash rather than a python start every 30s.
+      test: ["CMD", "bash", "-c", "exec 3<>/dev/tcp/127.0.0.1/8004 && printf 'GET /metrics HTTP/1.0\\r\\n\\r\\n' >&3 && head -c 12 <&3 | grep -q ' 200'"]
+      interval: 60s
+      timeout: 10s
+      retries: 3
+      # Imports alone took 2 min on helios when its CPU was starved.
+      start_period: 180s
 
 networks:
   monitoring_net:

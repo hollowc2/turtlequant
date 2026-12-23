@@ -654,7 +654,7 @@ def test_default_delta_cap_fits_a_minimum_order_on_a_100_dollar_nav():
     # minimum; the shipped cap must leave room for it.
     from turtlequant.trader import delta_headroom_usd, min_buy_usd
 
-    cap_pct = float(re.search(r'MAX_ASSET_DELTA_PCT: "([\d.]+)"', (Path(__file__).resolve().parent.parent / "docker-compose.yml").read_text()).group(1))
+    cap_pct = float(re.search(r'MAX_ASSET_DELTA_PCT: "([\d.]+)"', (Path(__file__).resolve().parent.parent / "docker-compose.live.yml").read_text()).group(1))
     book = OrderBook(token_id="t", min_order_size=5.0)
     headroom = delta_headroom_usd(0.0, 16.5 * 0.53, 0.53, cap_pct * 100.0)
     assert headroom >= min_buy_usd(book, 0.549)

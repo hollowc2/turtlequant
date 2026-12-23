@@ -22,16 +22,16 @@ def _block(text: str, header: str) -> str:
 
 
 def test_shared_service_config_runs_an_init():
-    common = _block((ROOT / "docker-compose.yml").read_text(), "x-bot-common:")
+    common = _block(_live(), "x-bot-common:")
     assert re.search(r"^  init: true$", common, re.M)
 
 
 def test_every_service_inherits_the_shared_config():
-    services = _block((ROOT / "docker-compose.yml").read_text(), "services:")
+    services = _block(_live(), "services:")
     names = re.findall(r"^  ([\w-]+):$", services, re.M)
     assert names
     for name in names:
-        if name == "turtlequant-vpn":  # a third-party image, not a copy of a shadow service
+        if name == "turtlequant-vpn":  # a third-party image, not a TurtleQuant service
             continue
         body = re.search(rf"^  {name}:\n((?:    .*\n|\s*\n|  #.*\n)*)", services, re.M).group(1)
         assert "<<: *bot-common" in body, f"{name} does not merge *bot-common, so has no init"
@@ -57,29 +57,23 @@ def _live_service(name: str) -> str:
 
 
 def test_live_is_its_own_project():
-    # A shared project name would let `up` on either file recreate the other's
-    # containers, so live would replace shadow instead of running beside it.
     assert re.search(r"^name: turtlequant-live$", _live(), re.M)
 
 
-def test_live_services_extend_shadow_and_rename_containers():
+def test_live_containers_are_explicit_and_shadow_services_are_gone():
     services = _block(_live(), "services:")
-    names = re.findall(r"^  ([\w-]+):$", services, re.M)
-    shadow = set(re.findall(r"^    container_name: (\S+)$", (ROOT / "docker-compose.yml").read_text(), re.M))
-    assert names
-    for name in names:
-        if name == "turtlequant-vpn":  # a third-party image, not a copy of a shadow service
-            continue
-        body = re.search(rf"^  {name}:\n((?:    .*\n|\s*\n|  #.*\n)*)", services, re.M).group(1)
-        # extends carries over init: true from *bot-common.
-        assert re.search(r"^      file: docker-compose\.yml$", body, re.M), f"{name} does not extend shadow"
-        container = re.search(r"^    container_name: (\S+)$", body, re.M)
-        assert container, f"{name} would inherit shadow's container_name"
-        assert container.group(1) not in shadow
+    names = set(re.findall(r"^  ([\w-]+):$", services, re.M))
+    assert names == {"turtlequant-vpn", "turtlequant-bot-live", "turtlequant-grafana-exporter-live"}
+    containers = set(re.findall(r"^    container_name: (\S+)$", services, re.M))
+    assert containers == names
+    assert not (ROOT / "docker-compose.yml").exists()
+    for path in COMPOSE_FILES:
+        text = path.read_text()
+        assert not re.search(r"^  turtlequant-bot:$", text, re.M), path.name
+        assert not re.search(r"^  turtlequant-grafana-exporter:$", text, re.M), path.name
 
 
 def test_live_sizes_from_its_own_starting_nav():
-    # Without this, live inherits shadow's STARTING_NAV of 1000.
     assert re.search(r'^      STARTING_NAV: "100\.0"$', _live(), re.M)
 
 
@@ -154,18 +148,8 @@ def test_research_collector_is_an_independent_read_only_service():
 
 
 def test_only_one_research_writer_is_enabled_by_default():
-    assert re.search(r'^      RESEARCH_CAPTURE: "false"$', (ROOT / "docker-compose.yml").read_text(), re.M)
     assert re.search(r'^      RESEARCH_CAPTURE: "false"$', _live(), re.M)
     assert "RESEARCH_CAPTURE" not in _research()
-
-
-def test_shadow_remains_an_independent_on_demand_service():
-    services = _block((ROOT / "docker-compose.yml").read_text(), "services:")
-    bot = re.search(r"^  turtlequant-bot:\n((?:    .*\n|\s*\n|  #.*\n)*)", services, re.M).group(1)
-    assert '"--shadow"' in bot
-    assert "/opt/turtlequant/state:/app/state" in bot
-    assert re.search(r'^      RESEARCH_CAPTURE: "false"$', bot, re.M)
-    assert "/opt/turtlequant/state/live-state" not in bot
 
 
 def test_live_exporter_reads_research_status_read_only():
