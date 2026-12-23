@@ -29,8 +29,9 @@ def test_every_queried_turtlequant_metric_is_exported():
 def test_dashboard_keeps_its_uid_and_documented_rows():
     assert DASHBOARD["uid"] == "turtlequant-monitor"
     rows = {panel["title"] for panel in DASHBOARD["panels"] if panel["type"] == "row"}
-    # README.md and docs/OPS.md send operators to this row by name.
-    assert "Phase 1 Shadow Soak" in rows
+    # docs/OPS.md refers to the live scan-quality row; shadow soak was retired.
+    assert "Scan Quality" in rows
+    assert "Phase 1 Shadow Soak" not in rows
 
 
 def test_dashboard_defaults_to_live_strategy():
@@ -41,6 +42,8 @@ def test_dashboard_defaults_to_live_strategy():
     assert [option["value"] for option in strategy["options"] if option.get("selected")] == [
         "turtlequant-live"
     ]
+    assert [option["value"] for option in strategy["options"]] == ["turtlequant-live"]
+    assert "Shadow" not in strategy["query"]
 
 
 def test_panel_ids_are_unique_and_rows_do_not_overlap():

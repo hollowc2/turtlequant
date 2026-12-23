@@ -3,7 +3,7 @@
 How to deploy, monitor and recover TurtleQuant on the VPS.
 
 **Contents:**
-[Deploy](#deploy) · [Secrets](#secrets) · [Monitoring](#monitoring) · [Shadow soak](#phase-1-shadow-soak) · [Entry gate](#entry-gate-and-circuit-breaker) · [State files](#state-files-and-growth) · [Rollback](#backup-and-rollback) · [Scripts](#ops-scripts) · [Performance page](#public-performance-page) · [Live trading](#live-trading-clob-v2) · [Credential rotation](#credential-rotation-deribit-leak)
+[Deploy](#deploy) · [Secrets](#secrets) · [Monitoring](#monitoring) · [Shadow soak](#phase-1-shadow-soak-retired) · [Entry gate](#entry-gate-and-circuit-breaker) · [State files](#state-files-and-growth) · [Rollback](#backup-and-rollback) · [Scripts](#ops-scripts) · [Performance page](#public-performance-page) · [Live trading](#live-trading-clob-v2) · [Credential rotation](#credential-rotation-deribit-leak)
 
 ---
 
@@ -86,8 +86,8 @@ and its `turtlequant` Prometheus scrape job removed. The live exporter reads
 `turtlequant_research_*` health/freshness/quota metrics. See
 [RESEARCH-COLLECTOR.md](RESEARCH-COLLECTOR.md) for the exact production
 rollback and remaining dependencies. Live (`turtlequant-live`) and research
-alerts keep working; the Phase 1 Shadow Soak row is empty without shadow series,
-and its shadow-soak rules were removed on 2026-12-23.
+alerts keep working; the **Scan Quality** row reports live scan metrics, the
+**Strategy** selector offers Live only, and shadow-soak rules were removed on 2026-12-23.
 
 ### Discord messages and errors
 
@@ -120,7 +120,7 @@ docker compose -f /opt/turtlequant-app/releases/discord-msg-20261206/docker-comp
 
 ### Live vs Shadow row
 
-Below **Account**, this row always shows both bots and ignores the **Strategy** selector. Live is an execution test, so the question is whether live's decisions and fills match shadow's, not whether it makes money.
+Below **Account**, this row compares live with historical shadow series and ignores the **Strategy** selector. Shadow history is frozen at 2026-12-23; live is an execution test, so the question is whether live's decisions and fills matched shadow's, not whether it makes money.
 
 | Panel | Watch for |
 |-------|-----------|
@@ -131,11 +131,10 @@ Below **Account**, this row always shows both bots and ignores the **Strategy** 
 | Order Integrity | Anything above zero: outstanding order intents, failed orders, broker failures |
 | Live Fills vs Shadow | Each recent live fill beside shadow's fill on the same market and side within 24h: entry prices, price and slippage gaps, and size as a share of each bot's NAV |
 
-When shadow is stopped, the Live vs Shadow row still shows live series; new
-live fills show live-only columns, and shadow-soak panels are empty. Historical
-shadow fills remain readable from `/opt/turtlequant/state`. The research
-store is independent (`docker-compose.research.yml`), so it continues while
-shadow is stopped.
+After shadow retirement, the Live vs Shadow row keeps historical shadow
+comparisons; new live fills show live-only columns. Historical shadow fills
+remain readable from `/opt/turtlequant/state`. The research store is
+independent (`docker-compose.research.yml`), so it continues regardless.
 
 The funnel counts come from `scan_summary` (`turtlequant_scan_outcomes_total{outcome}`, a fixed set of counters). They're per scan, so a market that stays a candidate counts on every scan.
 
@@ -249,7 +248,7 @@ All of these are in the state directory.
 The exporter reads the history and diagnostics files incrementally.
 - It keeps running totals, not every event.
 - It copes with partly written lines, truncation and rotation.
-- Its shadow-soak ratios cover only the diagnostics that are still kept.
+- Its scan-quality ratios cover only the diagnostics that are still kept.
 
 ---
 
@@ -467,7 +466,7 @@ Then add a scrape job to `/opt/monitoring/prometheus.yml` and reload Prometheus:
       - targets: ["turtlequant-grafana-exporter-live:8004"]
 ```
 
-Add it only when live is deployed: a job with no exporter fires TurtleQuantExporterUnreachable. In Grafana, the **Strategy** selector switches historical Shadow series with Live, except for the [Live vs Shadow row](#live-vs-shadow-row), which shows both when shadow history exists.
+Add it only when live is deployed: a job with no exporter fires TurtleQuantExporterUnreachable. In Grafana, the **Strategy** selector offers Live only (shadow series are frozen at 2026-12-23), except for the [Live vs Shadow row](#live-vs-shadow-row), which shows both when shadow history exists.
 
 To stop live:
 
