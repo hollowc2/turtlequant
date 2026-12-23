@@ -207,6 +207,8 @@ class ResearchCapture:
         self.dropped = 0
         self.completed = 0
         self.book_cursor = 0
+        self._last_success: dict[str, object] = {}
+        self._last_bytes_used = self._bytes_used()
         self.run_started_at = datetime.now(UTC).isoformat()
         source_dir = Path(__file__).resolve().parent
         self.code_hashes = {name:hashlib.sha256((source_dir/name).read_bytes()).hexdigest() for name in (
@@ -224,10 +226,22 @@ class ResearchCapture:
             self.dropped += 1
             log.warning("Research queue full; snapshot dropped (%d total)",self.dropped)
 
+    def _bytes_used(self) -> int:
+        return sum(p.stat().st_size for p in self.directory.iterdir() if p.is_file())
+
     def write_status(self, **fields) -> None:
+        if "last_snapshot_ts" in fields:
+            self._last_success = {key: fields[key] for key in (
+                "last_snapshot_ts", "last_file", "last_book_sampling", "minute_backfill",
+            ) if key in fields}
+        if fields.get("bytes_used") is not None:
+            self._last_bytes_used = fields["bytes_used"]
         status = {"schema_version":1,"updated_at":datetime.now(UTC).isoformat(),
                   "run_started_at":self.run_started_at,
-                  "completed_snapshots":self.completed,"dropped_snapshots":self.dropped,**fields}
+                  "completed_snapshots":self.completed,"dropped_snapshots":self.dropped,
+                  **getattr(self, "_last_success", {}),
+                  "bytes_used":getattr(self, "_last_bytes_used", 0),
+                  "max_bytes":self.max_bytes,**fields}
         temp = self.directory / "status.tmp"
         temp.write_text(json.dumps(status,indent=2)+"\n")
         temp.replace(self.directory / "status.json")
@@ -289,12 +303,12 @@ class ResearchCapture:
         while True:
             snapshot = self.pending.get()
             try:
-                used = sum(p.stat().st_size for p in self.directory.iterdir() if p.is_file())
+                used = self._bytes_used()
                 if used>=self.max_bytes or shutil.disk_usage(self.directory).free < 1024**3:
                     self.dropped += 1
-                    self.write_status(state="storage_limit",bytes_used=used,max_bytes=self.max_bytes)
+                    self.write_status(state="storage_limit",bytes_used=used)
                     continue
-                self.write_status(state="capturing",snapshot_ts=snapshot["ts"],bytes_used=used,max_bytes=self.max_bytes)
+                self.write_status(state="capturing",snapshot_ts=snapshot["ts"],bytes_used=used)
                 if reader is None:
                     reader = ExecutionClient(mode="shadow")  # public data only, never wallet keys
                 if minutes is None:
@@ -307,7 +321,7 @@ class ResearchCapture:
                 self.completed += 1
                 self.write_status(state="collecting",last_snapshot_ts=snapshot["ts"],last_file=path.name,
                                   last_book_sampling=result["book_sampling"],minute_backfill=result["minute_backfill"],
-                                  bytes_used=used,max_bytes=self.max_bytes)
+                                  bytes_used=self._bytes_used())
             except Exception as exc:
                 self.dropped += 1
                 log.warning("Research capture failed: %s",exc)

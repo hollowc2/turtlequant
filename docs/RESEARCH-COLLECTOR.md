@@ -143,6 +143,38 @@ TURTLEQUANT_RESEARCH_IMAGE=turtlequant:research-collector-<YYYYMMDD> \
 
 Record the previous shadow research writer image/command so rollback is exact.
 
+Stage the updated live exporter code inside the same release directory. The
+active live exporter may mount frozen `src/` and `scripts/` from an older
+release for accounting/grafana adjustments; recreating it with that old frozen
+mount would run an exporter without the `turtlequant_research_*` code. Copy the
+active mounted trees (preserving all fee/PnL adjustment code), then overlay
+only this branch's exporter entrypoint:
+
+```bash
+cd /opt/turtlequant-app/releases/research-collector-<YYYYMMDD>
+mkdir -p live-exporter
+docker inspect --format '{{range .Mounts}}{{println .Source "\t" .Destination}}{{end}}' \
+  turtlequant-grafana-exporter-live
+# Copy the currently running exporter's frozen src/ and scripts/ (or the image's
+# copies if the live release does not mount them).
+docker cp turtlequant-grafana-exporter-live:/app/src live-exporter/src
+docker cp turtlequant-grafana-exporter-live:/app/scripts live-exporter/scripts
+cp scripts/grafana_exporter.py live-exporter/scripts/grafana_exporter.py
+grep -q 'turtlequant_research_up' live-exporter/scripts/grafana_exporter.py
+
+cat > live-exporter/compose.live.yml <<'YAML'
+services:
+  turtlequant-grafana-exporter-live:
+    volumes:
+      - /opt/turtlequant-app/releases/research-collector-<YYYYMMDD>/live-exporter/src:/app/src:ro
+      - /opt/turtlequant-app/releases/research-collector-<YYYYMMDD>/live-exporter/scripts:/app/scripts:ro
+YAML
+```
+
+Do not build the live exporter image from the checkout or reuse an older frozen
+`src/scripts` mount alone: either would drop the accounting corrections or the
+new research metrics code.
+
 ### 1. Stop the only research writer (shadow), preserving state
 
 ```bash
@@ -191,23 +223,35 @@ docker inspect --format '{{range .Config.Env}}{{println .}}{{end}}' turtlequant-
 
 ### 3. Attach research monitoring (live exporter only)
 
-In the active live release chain, add the read-only mount/env already declared
-in `docker-compose.live.yml`:
+`docker-compose.live.yml` now declares the read-only research mount and env:
 `/opt/turtlequant/state/research:/opt/turtlequant/research:ro` and
 `RESEARCH_DIR=/opt/turtlequant/research`. Recreate only the live exporter,
-using the current frozen release override so fee amendments and frozen
-`src/scripts` are preserved:
+preserving all active live overrides (including their fee/PnL data mounts), and
+put the new `live-exporter/compose.live.yml` from step 0 last so its updated
+`src/` and `scripts/` (with the new exporter code) replace the old frozen
+mounts:
 
 ```bash
 cd /opt/turtlequant-app
-# Preserve the currently active live override chain; example:
-docker compose -f docker-compose.live.yml \
-  -f releases/grafana-adjustments-20261201/compose.live.yml \
+# Keep every currently active live override from the running release chain;
+# append the staged exporter overlay last. Example shape:
+docker compose -p turtlequant-live \
+  -f docker-compose.live.yml \
+  <existing active live override files, in current order> \
+  -f releases/research-collector-<YYYYMMDD>/live-exporter/compose.live.yml \
   up -d --no-build --no-deps turtlequant-grafana-exporter-live
 ```
 
 Do not recreate `turtlequant-bot-live`. Verify it is still the same healthy
-container/image and its positions/order-intent journal are unchanged.
+container/image and its positions/order-intent journal is unchanged. Verify the
+recreated exporter is running the updated code and its research mount before
+reloading alerts:
+
+```bash
+curl -s http://127.0.0.1:8005/metrics | grep 'turtlequant_research_up'
+docker inspect --format '{{range .Mounts}}{{println .Source "->" .Destination}}{{end}}' \
+  turtlequant-grafana-exporter-live | grep research
+```
 
 Update Prometheus (outside this repo):
 
@@ -228,7 +272,9 @@ curl -s http://127.0.0.1:8005/metrics | grep -E 'turtlequant_research_(up|state|
 
 The live exporter emits research metrics only when `RESEARCH_DIR` is
 configured, so a shadow exporter without that mount does not emit a false
-`research_up=0`.
+`research_up=0`. The curl check must show `turtlequant_research_up`; if it does
+not, the old frozen exporter script is still mounted and alerts will stay
+silent.
 
 ### 4. Verify shadow remains available on demand
 

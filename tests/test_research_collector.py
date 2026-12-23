@@ -145,6 +145,25 @@ def test_standalone_collector_writes_compatible_snapshot_without_orders(tmp_path
     assert status["state"] == "collecting"
     assert status["completed_snapshots"] == 1
     assert status["max_bytes"] == 2 * 1024**3
+    assert status["last_snapshot_ts"] == saved["ts"]
+    assert status["last_file"] == new_file.name
+    assert status["last_book_sampling"] == saved["book_sampling"]
+    assert status["minute_backfill"] == saved["minute_backfill"]
+    # Usage is recomputed after writing the snapshot, not from pre-write bytes.
+    assert status["bytes_used"] >= historical.stat().st_size + new_file.stat().st_size
+
+    # Later states preserve last-success metadata and quota fields.
+    capture.write_status(state="error", error_type="TestError")
+    after_error = json.loads((research_dir / "status.json").read_text())
+    assert after_error["state"] == "error" and after_error["error_type"] == "TestError"
+    for key in ("last_snapshot_ts", "last_file", "last_book_sampling",
+                "minute_backfill", "bytes_used", "max_bytes"):
+        assert after_error[key] == status[key], key
+    capture.write_status(state="capturing", snapshot_ts="2026-12-23T00:00:00+00:00")
+    after_capture = json.loads((research_dir / "status.json").read_text())
+    assert after_capture["state"] == "capturing"
+    assert after_capture["last_snapshot_ts"] == status["last_snapshot_ts"]
+    assert after_capture["bytes_used"] == status["bytes_used"]
 
     # No trading state is created by the collector path.
     assert not (tmp_path / "turtlequant-positions.json").exists()
@@ -207,3 +226,44 @@ def test_collector_entrypoint_once_submits_snapshot_without_trading_components(t
     assert snapshot["entry_threshold"] == 0.05
     assert len(snapshot["rows"]) == 1 and snapshot["rows"][0]["a"] == "btc"
     assert "deribit_smiles" in snapshot
+
+
+def test_collector_skips_snapshot_when_discovery_has_no_priced_rows():
+    from test_trader import FakeScanner, FakeVol, market
+
+    capture = RecordingCapture()
+    vols = {
+        "btc": FakeVol(smile=(0.5, 0.0, 84_500.0)),
+        "eth": FakeVol(smile=(0.5, 0.0, 2_600.0)),
+    }
+
+    no_markets = ResearchCollector(
+        _config(),
+        scanner=FakeScanner([]),
+        vol_surfaces=vols,
+        capture=capture,
+        spot_source=_spot_source,
+    )
+    assert no_markets.capture_once() is False
+
+    no_spots = ResearchCollector(
+        _config(),
+        scanner=FakeScanner([market()]),
+        vol_surfaces=vols,
+        capture=capture,
+        spot_source=lambda _symbols: {},
+    )
+    assert no_spots.capture_once() is False
+
+    def failed_spots(_symbols):
+        raise RuntimeError("spot feed unavailable")
+
+    spot_error = ResearchCollector(
+        _config(),
+        scanner=FakeScanner([market()]),
+        vol_surfaces=vols,
+        capture=capture,
+        spot_source=failed_spots,
+    )
+    assert spot_error.capture_once() is False
+    assert capture.submitted == []

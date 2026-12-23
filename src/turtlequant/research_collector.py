@@ -69,7 +69,11 @@ class ResearchCollector:
         except Exception as exc:
             log.warning("Research market scan failed: %s", exc)
             return None
-        latest = self.spot_source(ASSET_TO_SYMBOL[asset] for asset in self.config.assets)
+        try:
+            latest = self.spot_source(ASSET_TO_SYMBOL[asset] for asset in self.config.assets) or {}
+        except Exception as exc:
+            log.warning("Research spot fetch failed: %s", exc)
+            return None
         spots = {asset: latest.get(ASSET_TO_SYMBOL[asset]) for asset in self.config.assets}
         rows: list[dict[str, object]] = []
         market_errors = 0
@@ -90,6 +94,12 @@ class ResearchCollector:
             except Exception as exc:
                 market_errors += 1
                 log.warning("Research pricing failed for %s: %s", market.market_id[:16], exc)
+        if not rows:
+            log.warning(
+                "Research snapshot skipped: no priced markets (markets=%d, errors=%d)",
+                len(markets), market_errors,
+            )
+            return None
         snapshot = build_mark_snapshot(
             rows=rows,
             pricing_model=self.config.pricing_model,
