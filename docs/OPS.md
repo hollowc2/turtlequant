@@ -15,18 +15,23 @@ git clone https://github.com/hollowc2/turtlequant.git /opt/turtlequant-app
 cd /opt/turtlequant-app
 ./scripts/setup-vps.sh
 cp .env.example .env   # fill in secrets on the VPS only
-docker compose up -d --build
+docker compose -f docker-compose.live.yml up -d --build
+docker compose -f docker-compose.research.yml up -d --build
 
 # Update
-cd /opt/turtlequant-app && git pull --ff-only && docker compose up -d --build
+cd /opt/turtlequant-app && git pull --ff-only \
+  && docker compose -f docker-compose.live.yml up -d --build \
+  && docker compose -f docker-compose.research.yml up -d --build
 ```
 
-`monitoring_net` must exist before `docker compose up`. Either the `/opt/monitoring` stack or `setup-vps.sh` creates it.
+`monitoring_net` must exist before the live Compose project starts. Either the `/opt/monitoring` stack or `setup-vps.sh` creates it.
+
+The shadow Compose services were removed on 2026-12-23. `docker-compose.live.yml` is self-contained; there is no base `docker-compose.yml`.
 
 | Path | Contents |
 |------|----------|
 | `/opt/turtlequant-app` | Deployed checkout: bot, exporter, performance-page cron and Compose files |
-| `/opt/turtlequant/state` | Shadow positions, history and bot log (bind-mounted); on-demand testing only |
+| `/opt/turtlequant/state` | Historical shadow positions, history and bot log (read-only pairing; shadow services removed 2026-12-23) |
 | `/opt/turtlequant/state/live-state` | Live positions, history and bot log (kept separate) |
 | `/opt/turtlequant/state/research` | Research store written only by the independent collector (`docker-compose.research.yml`) |
 | `/opt/turtlequant/data` | Calibration and auxiliary data |
@@ -36,9 +41,9 @@ cd /opt/turtlequant-app && git pull --ff-only && docker compose up -d --build
 - `/opt/polymarket/app/turtlequant` is the old monorepo copy. The bot ran from it until 2026-09-24 and it is no longer deployed.
 - `/opt/polymarket/app/crypto_up_or_down/state/turtlequant` holds old samples, not live state.
 
-The shadow bot's state is always in `/opt/turtlequant/state`. The live bot, when deployed, keeps its own in `/opt/turtlequant/state/live-state`.
+The live bot keeps its state in `/opt/turtlequant/state/live-state`. `/opt/turtlequant/state` holds historical shadow state for read-only fill pairing and evaluation.
 
-**Trading mode is set only on the command line:** `--shadow` (the Compose default), `--paper` or `--live --i-accept-live-risk`. There is no `PAPER_TRADE` environment variable.
+**Trading mode is set only on the command line:** `--shadow`, `--paper` or `--live --i-accept-live-risk`. There is no `PAPER_TRADE` environment variable. Only `turtlequant-bot-live` (`--live`) is deployed.
 
 ---
 
@@ -46,7 +51,7 @@ The shadow bot's state is always in `/opt/turtlequant/state`. The live bot, when
 
 Secrets live in `.env` on the VPS only. Never commit it.
 
-Compose reads only the variables named in `docker-compose.yml`. **Don't use `env_file:`** with a shared `.env`, or unrelated secrets will leak into the container.
+Compose reads only the variables named in `docker-compose.live.yml`, `docker-compose.research.yml` and `docker-compose.notifications.yml`. **Don't use `env_file:`** with a shared `.env`, or unrelated secrets will leak into the container.
 
 | Variable | Needed for |
 |----------|------------|
@@ -57,7 +62,7 @@ Compose reads only the variables named in `docker-compose.yml`. **Don't use `env
 
 The live service and `migrate_pusd_v2.py` read only the `POLYMARKET_*` names (the live executor enforces this in code, not only through Compose). The shared `.env` on helios also holds the old `crypto_up_or_down` bot's `PRIVATE_KEY`, `CLOB_API_*` and `FUNDER_ADDRESS`, and accepting those aliases would let live sign with that wallet. Read-only helpers such as `reconcile_nav.py` still fall back to them, so set `POLYMARKET_PRIVATE_KEY` before running them against the live wallet.
 
-**Shadow and paper modes never read the wallet key.** Order books, market info and fee rates all come from public CLOB endpoints, so the base `docker-compose.yml` passes no Polymarket secrets.
+**Shadow and paper modes never read the wallet key.** Order books, market info and fee rates all come from public CLOB endpoints. `docker-compose.live.yml` passes Polymarket secrets only to `turtlequant-bot-live`; the exporter gets none.
 
 The exporter is built from the same lockfile as the bot. It mounts only `src/` and `scripts/`, both read-only, so `.env` never enters a container.
 
@@ -73,7 +78,7 @@ The exporter is built from the same lockfile as the bot. It mounts only `src/` a
 | Notifications | Alertmanager in `/opt/monitoring` sends TurtleQuant alerts only to the Discord errors (infra) channel, never the trade channel. Shadow-soak alerts appear only in Prometheus and Grafana |
 
 Research capture runs in its own Compose project, `docker-compose.research.yml`
-(`turtlequant-research-collector`), independent of live and shadow. It was
+(`turtlequant-research-collector`), independent of live and historical shadow. It was
 deployed on Helios on 2026-12-23 from
 `/opt/turtlequant-app/releases/research-collector-20261223`; shadow was stopped
 and its `turtlequant` Prometheus scrape job removed. The live exporter reads
@@ -81,8 +86,8 @@ and its `turtlequant` Prometheus scrape job removed. The live exporter reads
 `turtlequant_research_*` health/freshness/quota metrics. See
 [RESEARCH-COLLECTOR.md](RESEARCH-COLLECTOR.md) for the exact production
 rollback and remaining dependencies. Live (`turtlequant-live`) and research
-alerts keep working while shadow is stopped; the Phase 1 Shadow Soak row and
-shadow-soak rules watch shadow only and are empty when shadow is stopped.
+alerts keep working; the Phase 1 Shadow Soak row is empty without shadow series,
+and its shadow-soak rules were removed on 2026-12-23.
 
 ### Discord messages and errors
 
@@ -149,7 +154,7 @@ docker compose -f /opt/monitoring/docker-compose.yml exec prometheus \
 | Bot stale | Bot log older than 180s for 3m |
 | No scans | Bot log older than 120s for 5m |
 | Exporter down | `exporter_scrape_success == 0` for 5m |
-| Exporter unreachable | `up{job="turtlequant"} == 0` for 5m: the exporter is dead or hung |
+| Exporter unreachable | `up{job="turtlequant-live"} == 0` for 5m: the exporter is dead or hung |
 | Exporter restarted | The exporter process restarted in the last 15m |
 | Failed orders | More than 3 failed orders in 15m |
 | Entries halted | `entries_halted == 1` for 15m. The `reason` label is one of `broker_failures`, `data_errors`, `stale_data`, `drawdown`, `daily_loss` or `halt_file`. Drawdown gating uses marked equity (realized NAV plus open positions at the executable bid) |
@@ -165,24 +170,14 @@ docker compose -f /opt/monitoring/docker-compose.yml exec prometheus \
 | Research storage near limit | Storage above 90% of quota for 30m |
 | Research dropped snapshots | Dropped counter increased in the last hour |
 
-**Shadow-soak quality:**
-
-| Alert | Fires when |
-|-------|------------|
-| No shadow quotes | Candidates were found but no `shadow_quote` was produced for 10m |
-| Ask erases edge | Recent `ask_erased_edge_ratio` above 25% for 10m |
-| Synthetic books high | `synthetic_book_ratio` above 20% for 15m |
-| Only synthetic books | No real CLOB books were used for 15m |
-| Parser hit rate low | Recent `parser_hit_rate` below 75% for 15m |
-| Realized-vol fallback high | `realized_vol_fallback_ratio` above 30% for 15m |
-| Only realized vol | No Deribit IV was used for 15m |
+Shadow-soak quality alerts were removed with the shadow services on 2026-12-23.
 
 ### Healthchecks
 
 | Container | Healthy when |
 |-----------|--------------|
-| `turtlequant-bot` | The log file (`LOG_FILE`, default `turtlequant-bot.log`) was modified in the last 180s |
-| `turtlequant-grafana-exporter` | `:8004/metrics` answers 200 |
+| `turtlequant-bot-live` | The log file (`LOG_FILE`, default `turtlequant-bot.log`) was modified in the last 180s |
+| `turtlequant-grafana-exporter-live` | `:8004/metrics` answers 200 |
 | `turtlequant-research-collector` | `research/status.json` modified within 20m (shell check) |
 
 Collector health/freshness is also exported by the live exporter; the collector
@@ -193,38 +188,14 @@ All bot, exporter and collector containers run with `init: true` so a healthchec
 
 ---
 
-## Phase 1 Shadow Soak
+## Phase 1 Shadow Soak (retired)
 
-Shadow is an on-demand testing mode now; research capture is independent
-(`docker-compose.research.yml`). Run shadow long enough to cover market
-discovery, pricing and order-book handling when testing a change. Base Compose
-defaults `RESEARCH_CAPTURE=false` so shadow does not contend with the collector
-for `/opt/turtlequant/state/research`.
-
-```bash
-cd /opt/turtlequant-app
-docker compose up -d --build turtlequant-bot turtlequant-grafana-exporter
-docker compose logs -f turtlequant-bot
-```
-
-Watch the **Phase 1 Shadow Soak** row in Grafana:
-
-| Metric | What healthy looks like |
-|--------|-------------------------|
-| `turtlequant_shadow_quotes_total` | Rises steadily while scans find candidates |
-| `turtlequant_ask_erased_edge_ratio` | Low. A high value means crossing the ask wipes out the edge |
-| `turtlequant_synthetic_book_ratio` | Low. A high value means many candidates had no real CLOB book. No mode fills on a synthetic book, so those entries are skipped (`synthetic_book_skipped` in `scan_summary`) and those exits hold (`synthetic_book_exits_held`) |
-| `turtlequant_parser_hit_rate` | High. Most discovered markets parse |
-| `turtlequant_realized_vol_fallback_ratio` | Low. A high value means Deribit IV coverage is weak |
-| `turtlequant_order_book_source_total` | Mostly real CLOB books |
-| `turtlequant_vol_source_total` | Mostly Deribit IV |
-
-**Promotion gate.** All of these must hold:
-1. No critical alerts fired during the soak.
-2. `shadow_quotes_total` rises during active scans.
-3. The synthetic-book and realized-vol fallback ratios are understood and acceptable.
-4. Parser misses have been reviewed.
-5. Failed-order and stale-exporter alerts are quiet.
+Shadow trading services (`turtlequant-bot`, `turtlequant-grafana-exporter`) and
+their seven shadow-soak alert rules were removed on 2026-12-23. Research
+capture runs independently (`docker-compose.research.yml`); `--shadow` remains
+a command-line mode in `scripts/turtlequant_bot.py` for isolated local testing,
+not a deployed service. Historical shadow state remains in
+`/opt/turtlequant/state`.
 
 ---
 
@@ -458,7 +429,7 @@ With `EXIT_RULE=ev`, the position usually holds to resolution, so the smoke test
 
 ### 5. Run the live container
 
-`docker-compose.live.yml` is its own Compose project, `turtlequant-live`. It runs beside shadow, which keeps going as the comparison for live fills. **Use it alone, never as an override on `docker-compose.yml`.**
+`docker-compose.live.yml` is its own self-contained Compose project, `turtlequant-live`. Shadow services were removed on 2026-12-23; historical shadow state remains at `/opt/turtlequant/state` as the comparison for live fills. **Use it alone, never as an override.**
 
 ```bash
 docker compose -f docker-compose.live.yml up -d --build
@@ -470,7 +441,7 @@ docker compose -f docker-compose.live.yml up -d --build
 | `turtlequant-grafana-exporter-live` | `live-state`, shadow's state at `/opt/turtlequant/shadow-state`, and research status at `/opt/turtlequant/research`, all read-only | `strategy="turtlequant-live"`, host port 8005, `turtlequant_research_*` |
 | `turtlequant-research-collector` (separate project) | `/opt/turtlequant/state/research` only, read-write | research snapshot files and `status.json`; no trading metrics |
 
-The live bot and live exporter extend their shadow services, so they share the image, init, logging and healthchecks. Live changes only its state, wallet secrets, `STARTING_NAV` (100) and metrics label. `STARTING_NAV` applies only at the first start in an empty `live-state`: the bot then writes the positions file, and NAV comes from it afterwards. The research collector is its own Compose project (`docker-compose.research.yml`), not a live service.
+The live bot and live exporter merge `x-bot-common`, so they share the image, init and logging; each service declares its own healthcheck. The bot uses its own state, wallet secrets, `STARTING_NAV` (100) and the exporter its own metrics label. `STARTING_NAV` applies only at the first start in an empty `live-state`: the bot then writes the positions file, and NAV comes from it afterwards. The research collector is its own Compose project (`docker-compose.research.yml`), not a live service.
 
 The live exporter does not run the host checkout's code. Its active chain is the
 `pending-dust-20261221` live overrides plus
@@ -479,12 +450,11 @@ The live exporter does not run the host checkout's code. Its active chain is the
 That mounts the `research-collector-20261223` release `src/` and `scripts/` — preserving the
 December 21 accounting fixes — and adds the read-only research mount and `RESEARCH_DIR`.
 Recreating the exporter from the `pending-dust-20261221` chain alone keeps trading/accounting
-code but removes research metrics. The shadow exporter is stopped with shadow; continuous
-shadow research was retired on 2026-12-23.
+code but removes research metrics. The shadow exporter and continuous shadow trading were retired on 2026-12-23.
 
 The live exporter reads shadow's history (`PAIR_STATE_DIR`) only to pair each live fill with shadow's for the **Live vs Shadow** row. It gets no wallet secrets and never calls the wallet. The wallet balance it exports is the one the live bot reads once per scan and saves in `turtlequant-risk.json`. If a read fails, the last good balance stays and `turtlequant_wallet_balance_age_sec` grows. When shadow is stopped, pairing still returns the live side and shows live-only columns; the exporter does not fail if shadow history is absent. The live exporter also reads research `status.json` read-only for collector health/freshness metrics.
 
-Research evaluation after shadow retirement: `scripts/evaluate_models.py` still
+Research evaluation after shadow retirement (services removed 2026-12-23): `scripts/evaluate_models.py` still
 reads `turtlequant-marks.jsonl`; use `/opt/turtlequant/state/live-state` for new
 marks while keeping `/opt/turtlequant/state` for historical shadow marks.
 Public performance cron already reads live-state only.
@@ -497,9 +467,9 @@ Then add a scrape job to `/opt/monitoring/prometheus.yml` and reload Prometheus:
       - targets: ["turtlequant-grafana-exporter-live:8004"]
 ```
 
-Add it only when live is deployed: the operational alerts cover both jobs, so a job with no exporter fires TurtleQuantExporterUnreachable. Shadow-soak quality alerts watch shadow only. In Grafana, the **Strategy** selector switches the dashboard between Shadow and Live, except for the [Live vs Shadow row](#live-vs-shadow-row), which always shows both.
+Add it only when live is deployed: a job with no exporter fires TurtleQuantExporterUnreachable. In Grafana, the **Strategy** selector switches historical Shadow series with Live, except for the [Live vs Shadow row](#live-vs-shadow-row), which shows both when shadow history exists.
 
-To stop live without touching shadow:
+To stop live:
 
 ```bash
 docker compose -f docker-compose.live.yml down

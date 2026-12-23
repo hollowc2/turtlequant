@@ -6,7 +6,7 @@ TurtleQuant trades crypto price markets on [Polymarket](https://polymarket.com) 
 
 A market like _"Will BTC be above $75,000 on March 30?"_ is a digital option. TurtleQuant prices it with Black-Scholes and Deribit implied volatility. When the model's probability beats the executable market price by enough, it trades the difference.
 
-It covers BTC and ETH threshold markets, from daily expiries out to year-end. That includes "above X on date", "reach / dip to X in month" and "by December 31" markets. Funded trading runs via `docker-compose.live.yml`. Shadow mode remains available on demand for testing simulated fills against real order books. Research capture runs independently in `docker-compose.research.yml`, without a trading bot or wallet credentials.
+It covers BTC and ETH threshold markets, from daily expiries out to year-end. That includes "above X on date", "reach / dip to X in month" and "by December 31" markets. Funded trading runs via `docker-compose.live.yml`. The shadow Compose services were removed on 2026-12-23; `--shadow` remains a CLI mode for local testing simulated fills against real order books. Research capture runs independently in `docker-compose.research.yml`, without a trading bot or wallet credentials.
 
 ---
 
@@ -15,7 +15,8 @@ It covers BTC and ETH threshold markets, from daily expiries out to year-end. Th
 ```bash
 ./scripts/setup-vps.sh     # create /opt/turtlequant/{state,data} and monitoring_net
 cp .env.example .env       # add secrets (never commit)
-docker compose up -d       # start in shadow mode
+docker compose -f docker-compose.live.yml up -d --build       # live bot, exporter, VPN
+docker compose -f docker-compose.research.yml up -d --build   # research collector
 ```
 
 For secrets, monitoring, alerts, healthchecks and rollback, see [docs/OPS.md](docs/OPS.md).
@@ -191,7 +192,7 @@ All of its dependencies are injected. `scripts/turtlequant_bot.py` only parses a
 
 ## Monitoring
 
-The Grafana exporter publishes shadow-soak quality metrics:
+The Grafana exporter publishes scan-quality metrics (the live strategy's `shadow_quote` diagnostics still populate them):
 
 | Metric |
 |--------|
@@ -207,9 +208,9 @@ The live exporter also exports research collector health and freshness
 (`turtlequant_research_*`) from the independent collector's `status.json`; see
 [docs/RESEARCH-COLLECTOR.md](docs/RESEARCH-COLLECTOR.md).
 
-Shadow is on demand now. When testing a change, run a shadow soak and review the
-**Phase 1 Shadow Soak** row in Grafana and the Prometheus alerts. Production
-research capture continues through the collector while shadow is stopped. It was
+Shadow trading services and their soak alert rules were removed on 2026-12-23;
+historical shadow state remains at `/opt/turtlequant/state` for read-only fill
+pairing and evaluation. Production research capture runs through the collector,
 deployed on Helios on 2026-12-23 from release
 `/opt/turtlequant-app/releases/research-collector-20261223`; see
 [docs/RESEARCH-COLLECTOR.md](docs/RESEARCH-COLLECTOR.md) for deployment evidence

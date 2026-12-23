@@ -21,7 +21,7 @@ or notifications. It writes the same schema-2 snapshots to the existing
 
 The bot flag `RESEARCH_CAPTURE=true` / `--research-capture` remains available
 for isolated shadow testing. Paper, live, and dry-run modes do not start it;
-`docker-compose.yml` now defaults it to `false` because the collector owns the
+`docker-compose.live.yml` defaults it to `false` because the collector owns the
 production store. Enabling it while the collector runs fails on the research
 writer lock rather than writing concurrently. Trading still uses the existing
 pricing model, consensus, sizing and exit rules. The offline forward/flat-IV

@@ -7,8 +7,10 @@ remains available on demand. The production release record is
 `/opt/turtlequant-app/releases/research-collector-20261223/DEPLOYMENT.md` and
 the deployed collector image is `turtlequant:research-collector-20261223`.
 This removes the continuously running shadow bot as a dependency for
-market/model research. Live trading remains the single funded bot. Shadow stays
-available on demand with its own state for testing.
+market/model research. Live trading remains the single funded bot. The shadow
+Compose services and shadow-soak alert rules were removed on 2026-12-23;
+historical shadow state remains at `/opt/turtlequant/state` for read-only fill
+pairing and evaluation. `--shadow` remains a CLI mode for isolated testing.
 
 ## Production deployment (2026-12-23)
 
@@ -46,7 +48,7 @@ Steady state on Helios:
 | `turtlequant-vpn` | `turtlequant-live` | `/opt/turtlequant-app/vpn-state` | Live-only VPN egress |
 | `turtlequant-research-collector` | `turtlequant-research` | `/opt/turtlequant/state/research` only | Read-only research capture |
 | `turtlequant-discord-logs` | `turtlequant-notifications` | notification cursors | Log forwarding |
-| Shadow services | `turtlequant-app` | `/opt/turtlequant/state` trading files | On-demand shadow testing only |
+| Shadow services | removed 2026-12-23 | historical `/opt/turtlequant/state` trading files | None; read-only pairing/evaluation |
 
 The collector is `scripts/research_collector.py` with the reusable core in
 `src/turtlequant/research_collector.py`. It calls the same market discovery

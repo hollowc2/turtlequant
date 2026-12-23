@@ -1,17 +1,16 @@
 # TurtleQuant alerting rules — load from /opt/monitoring/prometheus.yml (rule_files).
 # Requires Alertmanager (or Grafana unified alerting) for notifications.
-# Operational rules cover every scraped bot job: live ("turtlequant-live") and,
-# while configured, shadow ("turtlequant"). When shadow is intentionally stopped,
-# stop its exporter and remove its Prometheus scrape job so live and research
-# alerts stay meaningful; the shadow-soak quality rules watch shadow only.
+# Scraped job: live ("turtlequant-live"). Shadow trading was retired 2026-12-23;
+# its compose services, scrape job and soak rules are gone. Historical shadow
+# state remains readable for the dashboard's Live vs Shadow row.
 # Research collector health/freshness comes from the live exporter's read-only
-# research status mount and works whether or not shadow is running.
+# research status mount.
 
 groups:
   - name: turtlequant
     rules:
       - alert: TurtleQuantExporterDown
-        expr: turtlequant_exporter_scrape_success{strategy=~"turtlequant|turtlequant-live"} == 0
+        expr: turtlequant_exporter_scrape_success{strategy="turtlequant-live"} == 0
         for: 5m
         labels:
           severity: critical
@@ -22,16 +21,16 @@ groups:
       # The rule above needs a scrape to succeed: a dead or hung exporter
       # drops the series and never trips it.
       - alert: TurtleQuantExporterUnreachable
-        expr: up{job=~"turtlequant|turtlequant-live"} == 0
+        expr: up{job="turtlequant-live"} == 0
         for: 5m
         labels:
           severity: critical
         annotations:
           summary: "[{{ $labels.job }}] TurtleQuant exporter is not answering scrapes"
-          description: "Prometheus cannot scrape turtlequant-grafana-exporter:8004 — check the container and docker logs."
+          description: "Prometheus cannot scrape turtlequant-grafana-exporter-live:8004 — check the container and docker logs."
 
       - alert: TurtleQuantBotStale
-        expr: turtlequant_bot_log_age_sec{strategy=~"turtlequant|turtlequant-live"} > 180
+        expr: turtlequant_bot_log_age_sec{strategy="turtlequant-live"} > 180
         for: 3m
         labels:
           severity: critical
@@ -40,7 +39,7 @@ groups:
           description: "No log writes for >3m — scan loop may be hung or container crashed."
 
       - alert: TurtleQuantNoScans
-        expr: turtlequant_bot_log_age_sec{strategy=~"turtlequant|turtlequant-live"} > 120
+        expr: turtlequant_bot_log_age_sec{strategy="turtlequant-live"} > 120
         for: 5m
         labels:
           severity: warning
@@ -49,7 +48,7 @@ groups:
           description: "Expected log activity every ~60s during normal operation."
 
       - alert: TurtleQuantFailedOrdersSpike
-        expr: increase(turtlequant_failed_orders_total{strategy=~"turtlequant|turtlequant-live"}[15m]) > 3
+        expr: increase(turtlequant_failed_orders_total{strategy="turtlequant-live"}[15m]) > 3
         for: 5m
         labels:
           severity: warning
@@ -58,7 +57,7 @@ groups:
           description: "More than 3 failed_order events in 15 minutes."
 
       - alert: TurtleQuantEntriesHalted
-        expr: max by (strategy, reason) (turtlequant_entries_halted{strategy=~"turtlequant|turtlequant-live"}) == 1
+        expr: max by (strategy, reason) (turtlequant_entries_halted{strategy="turtlequant-live"}) == 1
         for: 15m
         labels:
           severity: warning
@@ -76,7 +75,7 @@ groups:
           description: "Live entries are blocked by stale market data. Check VPN connectivity and endpoint updates; position repricing may also be affected."
 
       - alert: TurtleQuantNavDrawdown
-        expr: turtlequant_current_drawdown_pct{strategy=~"turtlequant|turtlequant-live"} > 0.15
+        expr: turtlequant_current_drawdown_pct{strategy="turtlequant-live"} > 0.15
         for: 15m
         labels:
           severity: warning
@@ -85,82 +84,13 @@ groups:
           description: "The closed-trade equity curve exceeded 15% drawdown from its realized peak. This is separate from the mark-to-bid entry gate."
 
       - alert: TurtleQuantExporterRestarted
-        expr: changes(process_start_time_seconds{job=~"turtlequant|turtlequant-live"}[15m]) > 0
+        expr: changes(process_start_time_seconds{job="turtlequant-live"}[15m]) > 0
         for: 1m
         labels:
           severity: warning
         annotations:
           summary: "[{{ $labels.job }}] TurtleQuant Prometheus exporter restarted"
-          description: "turtlequant-grafana-exporter process restarted — check docker logs and bot health."
-
-      - alert: TurtleQuantNoShadowQuotes
-        expr: |
-          increase(turtlequant_shadow_quotes_total{strategy="turtlequant"}[10m]) == 0
-          and increase(turtlequant_mid_edge_candidates_total{strategy="turtlequant"}[10m]) > 0
-        for: 10m
-        labels:
-          severity: warning
-        annotations:
-          summary: "TurtleQuant shadow quote stream is idle"
-          description: "No shadow_quote events were exported for 10 minutes during the Phase 1 soak."
-
-      - alert: TurtleQuantAskErasesEdgeHigh
-        expr: turtlequant_ask_erased_edge_ratio_recent{strategy="turtlequant"} > 0.25
-        for: 10m
-        labels:
-          severity: warning
-        annotations:
-          summary: "TurtleQuant executable ask is erasing modeled edge"
-          description: "More than 25% of candidate edges are erased after crossing the executable ask."
-
-      - alert: TurtleQuantSyntheticBookRatioHigh
-        expr: turtlequant_synthetic_book_ratio{strategy="turtlequant"} > 0.20
-        for: 15m
-        labels:
-          severity: warning
-        annotations:
-          summary: "TurtleQuant synthetic order-book usage is elevated"
-          description: "More than 20% of quote events are using synthetic book fallback during the shadow soak."
-
-      - alert: TurtleQuantParserHitRateLow
-        expr: turtlequant_parser_hit_rate_recent{strategy="turtlequant"} < 0.75
-        for: 15m
-        labels:
-          severity: warning
-        annotations:
-          summary: "TurtleQuant parser hit rate is low"
-          description: "Less than 75% of discovered markets are being parsed into tradable contracts."
-
-      - alert: TurtleQuantRealizedVolFallbackHigh
-        expr: turtlequant_realized_vol_fallback_ratio{strategy="turtlequant"} > 0.30
-        for: 15m
-        labels:
-          severity: warning
-        annotations:
-          summary: "TurtleQuant realized-vol fallback usage is elevated"
-          description: "More than 30% of volatility lookups are falling back from Deribit IV to realized volatility."
-
-      - alert: TurtleQuantOnlySyntheticBooks
-        expr: |
-          sum by (strategy) (increase(turtlequant_order_book_source_total{strategy="turtlequant", source="clob"}[15m])) == 0
-          and sum by (strategy) (increase(turtlequant_order_book_source_total{strategy="turtlequant"}[15m])) > 0
-        for: 15m
-        labels:
-          severity: warning
-        annotations:
-          summary: "TurtleQuant has no real order-book source events"
-          description: "Order-book source counters increased, but only synthetic fallback sources were observed."
-
-      - alert: TurtleQuantOnlyRealizedVol
-        expr: |
-          sum by (strategy) (increase(turtlequant_vol_source_total{strategy="turtlequant", source="deribit"}[15m])) == 0
-          and sum by (strategy) (increase(turtlequant_vol_source_total{strategy="turtlequant"}[15m])) > 0
-        for: 15m
-        labels:
-          severity: warning
-        annotations:
-          summary: "TurtleQuant has no implied-vol source events"
-          description: "Volatility source counters increased, but only realized-vol fallback sources were observed."
+          description: "turtlequant-grafana-exporter-live process restarted — check docker logs and bot health."
 
   - name: turtlequant-research
     rules:
