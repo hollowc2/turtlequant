@@ -129,6 +129,8 @@ df -h /opt/turtlequant
 # Record the active live Compose chain/overrides before recreating its exporter
 # (the accounting/grafana release may mount frozen src/scripts and fee data).
 docker inspect --format '{{.Config.Image}}' turtlequant-grafana-exporter-live
+docker inspect --format '{{index .Config.Labels "com.docker.compose.project.config_files"}}' \
+  turtlequant-bot turtlequant-grafana-exporter-live
 ```
 
 Choose a release directory, e.g.
@@ -141,14 +143,32 @@ TURTLEQUANT_RESEARCH_IMAGE=turtlequant:research-collector-<YYYYMMDD> \
   docker compose -f docker-compose.research.yml build
 ```
 
-Record the previous shadow research writer image/command so rollback is exact.
+Record the exact previous shadow research writer deployment (the currently
+running December 21 release image, command, environment, mounts and active
+Compose file list) for rollback. Do not use the historical November 1
+`research-capture-20261101` release: it predates later fixes.
 
-Stage the updated live exporter code inside the same release directory. The
-active live exporter may mount frozen `src/` and `scripts/` from an older
-release for accounting/grafana adjustments; recreating it with that old frozen
-mount would run an exporter without the `turtlequant_research_*` code. Copy the
-active mounted trees (preserving all fee/PnL adjustment code), then overlay
-only this branch's exporter entrypoint:
+```bash
+cd /opt/turtlequant-app/releases/research-collector-<YYYYMMDD>
+mkdir -p backups
+docker inspect turtlequant-bot > backups/shadow-bot-before.json
+docker inspect turtlequant-grafana-exporter > backups/shadow-exporter-before.json
+docker inspect --format '{{.Config.Image}}' turtlequant-bot
+docker inspect --format '{{range .Config.Env}}{{println .}}{{end}}' turtlequant-bot \
+  > backups/shadow-bot-env-before.txt
+docker inspect --format '{{range .Mounts}}{{println .Source "->" .Destination}}{{end}}' \
+  turtlequant-bot > backups/shadow-bot-mounts-before.txt
+```
+
+The deployed base Compose file on Helios does not yet include the independent
+research collector's mount or `RESEARCH_DIR`. Stage the updated live exporter
+code and its research mount/env in one release-local override. The active live
+exporter may mount frozen `src/` and `scripts/` from an older release for
+accounting/grafana adjustments; recreating it with that old frozen mount would
+run an exporter without the `turtlequant_research_*` code. Copy the active
+mounted trees (preserving all fee/PnL adjustment code), overlay only this
+branch's exporter entrypoint, and include both research additions in the
+override:
 
 ```bash
 cd /opt/turtlequant-app/releases/research-collector-<YYYYMMDD>
@@ -168,18 +188,37 @@ services:
     volumes:
       - /opt/turtlequant-app/releases/research-collector-<YYYYMMDD>/live-exporter/src:/app/src:ro
       - /opt/turtlequant-app/releases/research-collector-<YYYYMMDD>/live-exporter/scripts:/app/scripts:ro
+      - /opt/turtlequant/state/research:/opt/turtlequant/research:ro
+    environment:
+      RESEARCH_DIR: "/opt/turtlequant/research"
 YAML
 ```
 
 Do not build the live exporter image from the checkout or reuse an older frozen
 `src/scripts` mount alone: either would drop the accounting corrections or the
-new research metrics code.
+new research metrics code. Do not rely on the live base Compose file for the
+research mount/env; the release-local override above supplies both regardless
+of what is currently on Helios.
+
+The currently deployed shadow image predates the research-store single-writer
+lock. Stage an explicit no-capture override for on-demand shadow starts; never
+start that image without `RESEARCH_CAPTURE=false` while the collector is
+running:
+
+```bash
+cat > shadow-no-capture.yml <<'YAML'
+services:
+  turtlequant-bot:
+    environment:
+      RESEARCH_CAPTURE: "false"
+YAML
+```
 
 ### 1. Stop the only research writer (shadow), preserving state
 
 ```bash
 cd /opt/turtlequant-app
-docker compose -p turtlequant-app stop turtlequant-bot turtlequant-grafana-exporter
+docker stop turtlequant-bot turtlequant-grafana-exporter
 ```
 
 This stops shadow only; `turtlequant-live` is a separate project and must stay
@@ -223,13 +262,13 @@ docker inspect --format '{{range .Config.Env}}{{println .}}{{end}}' turtlequant-
 
 ### 3. Attach research monitoring (live exporter only)
 
-`docker-compose.live.yml` now declares the read-only research mount and env:
-`/opt/turtlequant/state/research:/opt/turtlequant/research:ro` and
-`RESEARCH_DIR=/opt/turtlequant/research`. Recreate only the live exporter,
-preserving all active live overrides (including their fee/PnL data mounts), and
-put the new `live-exporter/compose.live.yml` from step 0 last so its updated
-`src/` and `scripts/` (with the new exporter code) replace the old frozen
-mounts:
+The release-local `live-exporter/compose.live.yml` from step 0 supplies the
+research mount (`/opt/turtlequant/state/research:/opt/turtlequant/research:ro`)
+and `RESEARCH_DIR=/opt/turtlequant/research` even though Helios's current base
+Compose file lacks them. Recreate only the live exporter, preserving all active
+live overrides (including their fee/PnL data mounts), and put the new
+`live-exporter/compose.live.yml` last so its updated `src/` and `scripts/` (with
+the new exporter code) and research additions take effect:
 
 ```bash
 cd /opt/turtlequant-app
@@ -278,22 +317,34 @@ silent.
 
 ### 4. Verify shadow remains available on demand
 
-With the collector running, start shadow from the base Compose file only when
-needed. It uses `/opt/turtlequant/state` (independent from live-state) and has
-`RESEARCH_CAPTURE=false`:
+With the collector running, start shadow only with the release-local
+`shadow-no-capture.yml` override last, using the exact shadow Compose file
+chain recorded in step 0. The currently deployed shadow image predates the
+research-store single-writer lock, so the explicit `RESEARCH_CAPTURE=false`
+override is mandatory, not an optimization:
 
 ```bash
 cd /opt/turtlequant-app
-docker compose -p turtlequant-app up -d --no-build turtlequant-bot
+# Use the exact shadow Compose file list recorded in step 0 (the
+# com.docker.compose.project.config_files label), preserving the currently
+# deployed December 21 release, then append the no-capture override last:
+docker compose -p turtlequant-app \
+  -f <recorded shadow Compose files in order> \
+  -f releases/research-collector-<YYYYMMDD>/shadow-no-capture.yml \
+  up -d --no-build --no-deps turtlequant-bot
+# expect RESEARCH_CAPTURE=false before trusting the start:
+docker inspect --format '{{range .Config.Env}}{{println .}}{{end}}' turtlequant-bot \
+  | grep '^RESEARCH_CAPTURE='
 # verify shadow logs/state; stop it again after testing:
-docker compose -p turtlequant-app stop turtlequant-bot
+docker stop turtlequant-bot
 ```
 
 The collector mounts only `state/research`, so shadow's trading files do not
-collide. Do not set `RESEARCH_CAPTURE=true` on a shadow sharing this research
-directory; the writer lock will reject it. If an isolated capture test is
-required, give shadow a separate `STATE_DIR` and do not point it at the
-production research store.
+collide. Never enable `RESEARCH_CAPTURE=true` on the pre-lock shadow image
+against the production store; it would write concurrently without failing on
+the lock. If an isolated capture test is required, update to an image with the
+lock or give shadow a separate `STATE_DIR` and do not point it at the production
+research store.
 
 ### 5. Rollback
 
@@ -304,19 +355,45 @@ If the collector fails after shadow is stopped:
 ```bash
 cd /opt/turtlequant-app
 docker compose -f docker-compose.research.yml down
-# Restore the previous shadow research writer (recorded image/command;
-# override RESEARCH_CAPTURE=true if using the new base compose file).
+```
+
+Stop the collector before restoring the pre-lock shadow writer. Prefer resuming
+the exact pre-migration container recorded in step 0 if it was only stopped and
+not recreated:
+
+```bash
+# Only if step 4 did not recreate turtlequant-bot:
+docker start turtlequant-bot turtlequant-grafana-exporter
+```
+
+If the container was recreated, rebuild it from the exact shadow image/command/
+overrides recorded in step 0 (the currently deployed December 21 release), not
+the historical November 1 release, and explicitly enable capture:
+
+```bash
+cat > shadow-restore-capture.yml <<'YAML'
+services:
+  turtlequant-bot:
+    environment:
+      RESEARCH_CAPTURE: "true"
+YAML
+
+# Use the exact shadow Compose files recorded in step 0, in their active order:
 docker compose -p turtlequant-app \
-  -f docker-compose.yml \
-  -f releases/research-capture-20261101/compose.capture.yml \
+  -f <recorded shadow Compose files in order> \
+  -f shadow-restore-capture.yml \
   up -d --no-build --no-deps turtlequant-bot
+docker inspect --format '{{.Config.Image}}' turtlequant-bot
+docker inspect --format '{{range .Config.Env}}{{println .}}{{end}}' turtlequant-bot \
+  | grep '^RESEARCH_CAPTURE='
 ```
 
 Then recreate the live exporter using its previous release chain with the
 research mount removed, restore the shadow Prometheus scrape job, reload rules,
 and confirm `turtlequant-bot` is the only research writer. Existing schema-2
 snapshots and the SQLite minute index remain readable by the old worker;
-`.writer.lock` is harmless.
+`.writer.lock` is harmless. Do not use `releases/research-capture-20261101`:
+that historical release would revert subsequent December 21 fixes.
 
 If only the live exporter change fails, recreate the exporter from the previous
 release chain without the research mount; live trading is unaffected. If the

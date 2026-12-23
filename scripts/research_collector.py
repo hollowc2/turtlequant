@@ -235,8 +235,19 @@ def main(argv: list[str] | None = None) -> None:
     logger.info("")
 
     if args.once:
-        collector.capture_once()
-        capture.pending.join()
+        completed_before = int(getattr(capture, "completed", 0))
+        dropped_before = int(getattr(capture, "dropped", 0))
+        submitted = collector.capture_once()
+        if submitted:
+            capture.pending.join()
+        completed_after = int(getattr(capture, "completed", 0))
+        dropped_after = int(getattr(capture, "dropped", 0))
+        if not submitted or completed_after <= completed_before or dropped_after > dropped_before:
+            logger.error(
+                "Research collector one-shot failed (submitted=%s, completed=%d, dropped=%d)",
+                submitted, completed_after - completed_before, dropped_after - dropped_before,
+            )
+            sys.exit(1)
         logger.info("Research collector one-shot complete.")
         return
 

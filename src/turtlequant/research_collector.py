@@ -124,11 +124,11 @@ class ResearchCollector:
         if snapshot is None:
             return False
         try:
-            self.capture.submit(snapshot)
+            queued = self.capture.submit(snapshot)
         except Exception as exc:
             log.warning("Research capture submit failed: %s", exc)
             return False
-        return True
+        return queued is not False
 
     def next_delay(self, started_at: float) -> float:
         """Seconds until the next snapshot, preserving the configured cadence."""

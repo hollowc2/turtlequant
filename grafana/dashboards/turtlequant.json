@@ -43,24 +43,24 @@
         "name": "strategy",
         "label": "Strategy",
         "type": "custom",
-        "query": "Shadow : turtlequant,Live : turtlequant-live",
+        "query": "Live : turtlequant-live,Shadow : turtlequant",
         "multi": false,
         "includeAll": false,
         "hide": 0,
         "current": {
-          "text": "Shadow",
-          "value": "turtlequant",
+          "text": "Live",
+          "value": "turtlequant-live",
           "selected": true
         },
         "options": [
           {
-            "text": "Shadow",
-            "value": "turtlequant",
+            "text": "Live",
+            "value": "turtlequant-live",
             "selected": true
           },
           {
-            "text": "Live",
-            "value": "turtlequant-live",
+            "text": "Shadow",
+            "value": "turtlequant",
             "selected": false
           }
         ]

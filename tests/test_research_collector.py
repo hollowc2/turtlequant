@@ -187,9 +187,13 @@ def test_collector_entrypoint_once_submits_snapshot_without_trading_components(t
         def __init__(self, state_dir, *, max_books=20, max_bytes=2 * 1024**3):
             self.pending = Pending()
             self.submitted: list[dict] = []
+            self.completed = 0
+            self.dropped = 0
 
-        def submit(self, snapshot: dict) -> None:
+        def submit(self, snapshot: dict) -> bool:
             self.submitted.append(snapshot)
+            self.completed += 1
+            return True
 
     capture_instance = FakeCapture(tmp_path)
 
@@ -226,6 +230,74 @@ def test_collector_entrypoint_once_submits_snapshot_without_trading_components(t
     assert snapshot["entry_threshold"] == 0.05
     assert len(snapshot["rows"]) == 1 and snapshot["rows"][0]["a"] == "btc"
     assert "deribit_smiles" in snapshot
+
+
+def test_collector_entrypoint_once_exits_nonzero_without_priced_rows(tmp_path, monkeypatch):
+    from test_trader import FakeVol
+
+    joined: list[bool] = []
+
+    class Pending:
+        def join(self) -> None:
+            joined.append(True)
+
+    class FakeCapture:
+        def __init__(self, state_dir, *, max_books=20, max_bytes=2 * 1024**3):
+            self.pending = Pending()
+            self.submitted: list[dict] = []
+            self.completed = 0
+            self.dropped = 0
+
+        def submit(self, snapshot: dict) -> bool:
+            self.submitted.append(snapshot)
+            return True
+
+    capture_instance = FakeCapture(tmp_path)
+
+    class EmptyScanner:
+        def __init__(self, **_kwargs):
+            self.markets_fetched_at = datetime.now(UTC)
+
+        def get_active_markets(self):
+            return []
+
+    monkeypatch.setattr(collector_script, "ResearchCapture", lambda *a, **k: capture_instance)
+    monkeypatch.setattr(collector_script, "MarketScanner", EmptyScanner)
+    monkeypatch.setattr(collector_script, "VolSurface", lambda **_k: FakeVol(smile=(0.5, 0.0, 84_000.0)))
+    monkeypatch.setattr(collector_script, "fetch_latest_closes", _spot_source)
+    monkeypatch.setattr(collector_script, "set_corpus_file", lambda _path: None)
+    monkeypatch.setattr(collector_script.signal, "signal", lambda *_a: None)
+
+    with pytest.raises(SystemExit) as exc:
+        collector_script.main(["--state-dir", str(tmp_path), "--asset", "btc", "--once"])
+
+    assert exc.value.code == 1
+    assert capture_instance.submitted == []
+    assert joined == []
+
+
+def test_capture_restart_preserves_last_success_status(tmp_path):
+    research_dir = tmp_path / "research"
+    research_dir.mkdir()
+    previous = {
+        "state": "collecting",
+        "last_snapshot_ts": "2026-12-20T00:00:00+00:00",
+        "last_file": "snapshot-2026-12-20T00-00-00+00-00.json.gz",
+        "last_book_sampling": {"selected": 3},
+        "minute_backfill": {"btc": {"first_missing_ms": None}},
+        "bytes_used": 999,
+        "max_bytes": 1000,
+    }
+    (research_dir / "status.json").write_text(json.dumps(previous))
+    capture = ResearchCapture(tmp_path, max_bytes=2048)
+
+    capture.write_status(state="capturing", snapshot_ts="2026-12-23T00:00:00+00:00")
+
+    status = json.loads((research_dir / "status.json").read_text())
+    assert status["state"] == "capturing"
+    for key in ("last_snapshot_ts", "last_file", "last_book_sampling", "minute_backfill"):
+        assert status[key] == previous[key], key
+    assert status["max_bytes"] == 2048
 
 
 def test_collector_skips_snapshot_when_discovery_has_no_priced_rows():

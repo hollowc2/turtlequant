@@ -207,7 +207,7 @@ class ResearchCapture:
         self.dropped = 0
         self.completed = 0
         self.book_cursor = 0
-        self._last_success: dict[str, object] = {}
+        self._last_success = self._load_last_success()
         self._last_bytes_used = self._bytes_used()
         self.run_started_at = datetime.now(UTC).isoformat()
         source_dir = Path(__file__).resolve().parent
@@ -217,17 +217,31 @@ class ResearchCapture:
         self.thread = threading.Thread(target=self._run, name="research-capture",daemon=True)
         self.thread.start()
 
-    def submit(self, snapshot: dict) -> None:
+    def submit(self, snapshot: dict) -> bool:
         try:
             # Snapshot rows are never mutated after scan. The worker makes a
             # deep copy before enrichment; submit itself does no I/O.
             self.pending.put_nowait(snapshot)
+            return True
         except queue.Full:
             self.dropped += 1
             log.warning("Research queue full; snapshot dropped (%d total)",self.dropped)
+            return False
 
     def _bytes_used(self) -> int:
         return sum(p.stat().st_size for p in self.directory.iterdir() if p.is_file())
+
+    def _load_last_success(self) -> dict[str, object]:
+        """Keep the last completed snapshot across collector restarts."""
+        try:
+            status = json.loads((self.directory / "status.json").read_text())
+        except (OSError, ValueError):
+            return {}
+        if not isinstance(status, dict) or not status.get("last_snapshot_ts"):
+            return {}
+        return {key: status[key] for key in (
+            "last_snapshot_ts", "last_file", "last_book_sampling", "minute_backfill",
+        ) if key in status}
 
     def write_status(self, **fields) -> None:
         if "last_snapshot_ts" in fields:
