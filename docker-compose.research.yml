@@ -1,0 +1,59 @@
+# Independent research capture, run as its own Compose project beside live:
+#
+#   docker compose -f docker-compose.research.yml up -d --build
+#
+# Its own project name and container name keep it untouched when shadow or live
+# is stopped/recreated. It mounts only the existing research store, so it holds
+# no trading state or wallet/webhook secrets. The research store's lock rejects
+# a second writer.
+name: turtlequant-research
+
+services:
+  turtlequant-research-collector:
+    image: ${TURTLEQUANT_RESEARCH_IMAGE:-turtlequant:local}
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: turtlequant-research-collector
+    restart: unless-stopped
+    init: true
+    command:
+      - "python"
+      - "scripts/research_collector.py"
+      - "--state-dir"
+      - "/app/state"
+      - "--asset"
+      - "btc,eth"
+    volumes:
+      # Same store the shadow bot used; only research/ is writable.
+      - /opt/turtlequant/state/research:/app/state/research
+    environment:
+      STATE_DIR: "/app/state"
+      ASSET: "btc,eth"
+      # Match the strategy snapshot/configuration live and shadow record.
+      ENTRY_THRESHOLD: "0.05"
+      MIN_ENTRY_HOURS: "168"
+      MAX_ENTRY_HOURS: "2160"
+      PRICING_MODEL: "smile"
+      MODEL_CONSENSUS: "true"
+      SIDES: "yes,no"
+      MARKS_INTERVAL_SECS: "900"
+      MIN_LIQUIDITY: "5000"
+      MAX_SPREAD: "0.03"
+      MAX_IV_AGE_SECS: "0"
+      # Optional public market-data credentials; never Polymarket/wallet keys.
+      DERIBIT_CLIENT_ID: "${DERIBIT_CLIENT_ID:-}"
+      DERIBIT_CLIENT_SECRET: "${DERIBIT_CLIENT_SECRET:-}"
+    healthcheck:
+      # status.json is rewritten at the start and completion of each snapshot.
+      # No python start: shell checks are cheap even on a starved host.
+      test: ["CMD-SHELL", "find /app/state/research/status.json -mmin -20 | grep -q ."]
+      interval: 60s
+      timeout: 10s
+      retries: 3
+      start_period: 120s
+    logging:
+      driver: "json-file"
+      options:
+        max-size: "10m"
+        max-file: "5"

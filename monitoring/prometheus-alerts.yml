@@ -1,7 +1,11 @@
 # TurtleQuant alerting rules — load from /opt/monitoring/prometheus.yml (rule_files).
 # Requires Alertmanager (or Grafana unified alerting) for notifications.
-# Operational rules cover shadow ("turtlequant") and live ("turtlequant-live");
-# the shadow-soak quality rules watch shadow only.
+# Operational rules cover every scraped bot job: live ("turtlequant-live") and,
+# while configured, shadow ("turtlequant"). When shadow is intentionally stopped,
+# stop its exporter and remove its Prometheus scrape job so live and research
+# alerts stay meaningful; the shadow-soak quality rules watch shadow only.
+# Research collector health/freshness comes from the live exporter's read-only
+# research status mount and works whether or not shadow is running.
 
 groups:
   - name: turtlequant
@@ -157,3 +161,50 @@ groups:
         annotations:
           summary: "TurtleQuant has no implied-vol source events"
           description: "Volatility source counters increased, but only realized-vol fallback sources were observed."
+
+  - name: turtlequant-research
+    rules:
+      - alert: TurtleQuantResearchCollectorDown
+        expr: turtlequant_research_up == 0
+        for: 5m
+        labels:
+          severity: critical
+        annotations:
+          summary: "TurtleQuant research collector status is unavailable"
+          description: "The exporter cannot read research/status.json. Check turtlequant-research-collector, its research mount, and the collector log."
+
+      - alert: TurtleQuantResearchStale
+        expr: turtlequant_research_last_snapshot_age_sec > 2700
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "TurtleQuant research snapshots are stale"
+          description: "No completed research snapshot for >45m (three 15m cadences). Check collector health, market data and research storage."
+
+      - alert: TurtleQuantResearchCollectorError
+        expr: turtlequant_research_state{state=~"error|storage_limit"} == 1
+        for: 15m
+        labels:
+          severity: warning
+        annotations:
+          summary: "TurtleQuant research collector is in state {{ $labels.state }}"
+          description: "The collector is not completing snapshots. Storage limit stops capture without deleting evidence; archive old research or raise the quota."
+
+      - alert: TurtleQuantResearchStorageNearLimit
+        expr: turtlequant_research_max_bytes > 0 and turtlequant_research_storage_bytes / turtlequant_research_max_bytes > 0.9
+        for: 30m
+        labels:
+          severity: warning
+        annotations:
+          summary: "TurtleQuant research store is above 90% of its quota"
+          description: "Archive or preserve evidence before the 2 GiB quota makes the collector stop capturing."
+
+      - alert: TurtleQuantResearchDroppedSnapshots
+        expr: increase(turtlequant_research_dropped_snapshots_total[1h]) > 0
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "TurtleQuant research collector dropped snapshots"
+          description: "The research queue or capture worker dropped a snapshot in the last hour; check the collector log and state."

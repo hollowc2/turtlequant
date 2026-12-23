@@ -1,6 +1,9 @@
 from __future__ import annotations
 
 import importlib.util
+import json
+import time
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 import pytest
@@ -645,3 +648,61 @@ def test_pairing_is_off_without_a_pair_state_dir(tmp_path):
     families = _families(TurtleQuantCollector(str(live)))
 
     assert families["turtlequant_paired_fill_entry_price"].samples == []
+
+
+def test_research_collector_status_exports_health_and_freshness(tmp_path):
+    research = tmp_path / "research"
+    research.mkdir()
+    now = time.time()
+    (research / "status.json").write_text(json.dumps({
+        "schema_version": 1,
+        "state": "collecting",
+        "updated_at": datetime.fromtimestamp(now, UTC).isoformat(),
+        "run_started_at": datetime.fromtimestamp(now - 1000, UTC).isoformat(),
+        "last_snapshot_ts": datetime.fromtimestamp(now - 120, UTC).isoformat(),
+        "completed_snapshots": 4,
+        "dropped_snapshots": 1,
+        "bytes_used": 12345,
+        "max_bytes": 2 * 1024**3,
+    }))
+
+    families = _families(TurtleQuantCollector(str(tmp_path), research_dir=str(research)))
+
+    assert _sample_value(families["turtlequant_research_up"]) == 1.0
+    assert _sample_value(families["turtlequant_research_state"], state="collecting") == 1.0
+    assert _sample_value(families["turtlequant_research_last_snapshot_age_sec"]) == pytest.approx(120, abs=5)
+    assert _sample_value(families["turtlequant_research_completed_snapshots_total"]) == 4.0
+    assert _sample_value(families["turtlequant_research_dropped_snapshots_total"]) == 1.0
+    assert _sample_value(families["turtlequant_research_storage_bytes"]) == 12345.0
+    assert _sample_value(families["turtlequant_research_max_bytes"]) == float(2 * 1024**3)
+
+
+def test_missing_research_status_exports_down_and_unconfigured_exports_nothing(tmp_path):
+    research = tmp_path / "research"
+    research.mkdir()
+    configured = _families(TurtleQuantCollector(str(tmp_path), research_dir=str(research)))
+    assert _sample_value(configured["turtlequant_research_up"]) == 0.0
+    assert configured["turtlequant_research_last_snapshot_age_sec"].samples == []
+
+    unconfigured = _families(TurtleQuantCollector(str(tmp_path)))
+    assert unconfigured["turtlequant_research_up"].samples == []
+    assert unconfigured["turtlequant_research_state"].samples == []
+
+
+def test_research_status_without_last_snapshot_uses_run_start_age(tmp_path):
+    research = tmp_path / "research"
+    research.mkdir()
+    now = datetime.now(UTC)
+    (research / "status.json").write_text(json.dumps({
+        "state": "error",
+        "error_type": "RuntimeError",
+        "updated_at": now.isoformat(),
+        "run_started_at": (now - timedelta(seconds=600)).isoformat(),
+        "completed_snapshots": 0,
+        "dropped_snapshots": 1,
+    }))
+
+    families = _families(TurtleQuantCollector(str(tmp_path), research_dir=str(research)))
+
+    assert _sample_value(families["turtlequant_research_state"], state="error") == 1.0
+    assert _sample_value(families["turtlequant_research_last_snapshot_age_sec"]) == pytest.approx(600, abs=5)

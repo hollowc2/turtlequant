@@ -1,0 +1,311 @@
+# Independent research collector and shadow retirement
+
+Status: **code, Compose and tests only; not deployed.** This removes the
+continuously running shadow bot as a dependency for market/model research.
+Live trading remains the single funded bot. Shadow stays available on demand
+with its own state for testing.
+
+## Architecture
+
+Steady state on Helios:
+
+| Component | Compose project | Writes | Purpose |
+|-----------|-----------------|--------|---------|
+| `turtlequant-bot-live` | `turtlequant-live` | `/opt/turtlequant/state/live-state` | Funded live trading |
+| `turtlequant-grafana-exporter-live` | `turtlequant-live` | none (read-only mounts) | Live metrics + research status metrics |
+| `turtlequant-vpn` | `turtlequant-live` | `/opt/turtlequant-app/vpn-state` | Live-only VPN egress |
+| `turtlequant-research-collector` | `turtlequant-research` | `/opt/turtlequant/state/research` only | Read-only research capture |
+| `turtlequant-discord-logs` | `turtlequant-notifications` | notification cursors | Log forwarding |
+| Shadow services | `turtlequant-app` | `/opt/turtlequant/state` trading files | On-demand shadow testing only |
+
+The collector is `scripts/research_collector.py` with the reusable core in
+`src/turtlequant/research_collector.py`. It calls the same market discovery
+(`MarketScanner`), volatility surface (`VolSurface`), parser and pricing/mark
+row code (`src/turtlequant/market_snapshot.py`) as the bot, then submits to the
+existing `ResearchCapture` worker. `Trader` now delegates its pricing and
+mark-snapshot construction to that shared module; probabilities and formula
+semantics are unchanged.
+
+It never creates positions, risk state, order intents, simulated fills,
+portfolio objects, Discord clients or trade notifications. Its container has
+no wallet/CLOB secret environment and mounts only the research directory.
+`ResearchCapture` still uses `ExecutionClient(mode="shadow")` for public order
+books/fee lookups, never a live client or order method.
+
+`docker-compose.research.yml` is its own project (`turtlequant-research`).
+Start, inspect and stop it without touching live or shadow:
+
+```bash
+docker compose -f docker-compose.research.yml up -d --build
+docker compose -f docker-compose.research.yml ps
+docker logs --tail 100 turtlequant-research-collector
+docker compose -f docker-compose.research.yml down
+```
+
+The image tag defaults to `turtlequant:local`; a release can pin it with
+`TURTLEQUANT_RESEARCH_IMAGE=turtlequant:research-collector-YYYYMMDD`.
+
+### Research store compatibility
+
+The collector writes the same files under `<state-dir>/research/`:
+
+- `snapshot-<UTC timestamp>.json.gz`, research schema 2 (`research_snapshot`),
+  including `market_marks` schema-3 rows, pricing inputs, `deribit_smiles`,
+  order-book/fee sampling, Binance candle/backfill evidence and `prior_touch`.
+- `binance-raw-*.json.gz` and `binance-minutes.sqlite` (existing evidence reused
+  and backfill resumed from the first missing minute).
+- `status.json`, plus additive `bytes_used`/`max_bytes` fields for monitoring.
+
+The cadence is `MARKS_INTERVAL_SECS` (default 900s). The 2 GiB quota, 1 GiB free
+disk guard, atomic writes and never-overwrite behavior are unchanged. Existing
+history is preserved because the collector mounts the existing store and
+`write_gzip` refuses to replace an existing file. No automatic deletion occurs.
+
+A `.writer.lock` in the research directory is held exclusively for the lifetime
+of a `ResearchCapture` worker. A second writer fails closed with
+`research store is in use by another writer`. Shadow Compose now defaults
+`RESEARCH_CAPTURE` to `false`; only the collector should write that store in
+steady state.
+
+### Configuration to keep identical to the bots
+
+The collector records the snapshot configuration, so keep these Compose env
+values aligned with live/shadow when strategy settings change:
+`ENTRY_THRESHOLD`, `MIN_ENTRY_HOURS`, `MAX_ENTRY_HOURS`, `PRICING_MODEL`,
+`MODEL_CONSENSUS`, `SIDES`, `MIN_LIQUIDITY`, `MAX_SPREAD`, `MAX_IV_AGE_SECS`.
+`docker-compose.research.yml` sets the current deployed values. Optional
+`DERIBIT_CLIENT_ID`/`DERIBIT_CLIENT_SECRET` are market-data credentials only;
+the collector works unauthenticated.
+
+## Monitoring and downstream audit
+
+| Dependency | Before shadow retirement | With collector running and shadow stopped |
+|------------|--------------------------|-------------------------------------------|
+| Prometheus targets | `turtlequant` (shadow exporter) and `turtlequant-live` | Keep `turtlequant-live`; remove the `turtlequant` scrape job when shadow is intentionally stopped. The live exporter reads research status read-only. |
+| Alerts | Operational rules cover both jobs; shadow-soak rules watch `strategy="turtlequant"` | Live operational and new `turtlequant-research` alerts stay active. Remove the shadow scrape job (and shadow exporter) so old shadow series do not fire intentional-stop alerts; shadow-soak panels/rules then have no series. |
+| Grafana | Live vs Shadow row compares both strategies; Phase 1 Shadow Soak watches shadow | Live row and all live panels continue with live series only; new live fills show live-only when no shadow fill exists. Add the **Research Capture** row (collector up, snapshot age, completed/dropped, storage, state). |
+| Discord | Fill notifications from each bot; log forwarder labels LIVE/SHADOW | Live fills/logs and collector warnings (Docker logs/Prometheus) continue. The forwarder skips a missing shadow log; its saved cursor prevents replay once shadow returns. No collector trade notifications. |
+| Research evaluation | `scripts/evaluate_models.py --state-dir /opt/turtlequant/state` read shadow marks | Live bot still writes `turtlequant-marks.jsonl` with `RESEARCH_CAPTURE=false`. Point prospective evaluation at `/opt/turtlequant/state/live-state`; historical shadow marks remain at `/opt/turtlequant/state`. Research snapshots in `state/research` keep schema 2 for rescoring. |
+| Public performance page | Cron already uses `--state-dir /opt/turtlequant/state/live-state --mode live` | Unchanged; no shadow dependency. Strategy page also reads live state/log. |
+
+Collector health/freshness metrics (exported by the live exporter when
+`RESEARCH_DIR` is set):
+
+- `turtlequant_research_up` — 0 when `status.json` is missing/unreadable.
+- `turtlequant_research_state{state}` — active collector state; alerts fire on
+  `error` or `storage_limit`.
+- `turtlequant_research_last_snapshot_age_sec` — last successful snapshot, or
+  collector start if none yet (alert > 2700s).
+- `turtlequant_research_completed_snapshots_total`,
+  `turtlequant_research_dropped_snapshots_total`.
+- `turtlequant_research_storage_bytes`, `turtlequant_research_max_bytes`.
+
+Compose healthcheck: `status.json` modified within 20 minutes (the worker
+writes it at snapshot start and completion; shell check, no Python start).
+Alerts: `TurtleQuantResearchCollectorDown`, `TurtleQuantResearchStale`,
+`TurtleQuantResearchCollectorError`, `TurtleQuantResearchStorageNearLimit`,
+`TurtleQuantResearchDroppedSnapshots`.
+
+## Helios staged migration
+
+Do not run these until explicitly authorized. This is a staged transition, not
+part of the branch build. Keep live trading untouched; only the live exporter
+is recreated (not the live bot) for its read-only research mount.
+
+### 0. Preflight and identity
+
+From `/opt/turtlequant-app` on Helios:
+
+```bash
+# Record current live and shadow containers/images, health and state.
+docker ps --format '{{.Names}}\t{{.Image}}\t{{.Status}}'
+docker inspect --format '{{.Name}} {{.Image}}' \
+  turtlequant-bot-live turtlequant-bot turtlequant-grafana-exporter-live
+du -sh /opt/turtlequant/state/research
+ls -lt /opt/turtlequant/state/research | head
+cat /opt/turtlequant/state/research/status.json
+df -h /opt/turtlequant
+
+# Record the active live Compose chain/overrides before recreating its exporter
+# (the accounting/grafana release may mount frozen src/scripts and fee data).
+docker inspect --format '{{.Config.Image}}' turtlequant-grafana-exporter-live
+```
+
+Choose a release directory, e.g.
+`/opt/turtlequant-app/releases/research-collector-<YYYYMMDD>`, with the frozen
+source/compose files. Build the collector image without starting it:
+
+```bash
+cd /opt/turtlequant-app/releases/research-collector-<YYYYMMDD>
+TURTLEQUANT_RESEARCH_IMAGE=turtlequant:research-collector-<YYYYMMDD> \
+  docker compose -f docker-compose.research.yml build
+```
+
+Record the previous shadow research writer image/command so rollback is exact.
+
+### 1. Stop the only research writer (shadow), preserving state
+
+```bash
+cd /opt/turtlequant-app
+docker compose -p turtlequant-app stop turtlequant-bot turtlequant-grafana-exporter
+```
+
+This stops shadow only; `turtlequant-live` is a separate project and must stay
+up and healthy. Check no research temp writer remains:
+
+```bash
+docker ps --filter name=turtlequant-bot
+ls /opt/turtlequant/state/research/*.tmp 2>/dev/null || true
+```
+
+Leave existing snapshots, `binance-minutes.sqlite`, `binance-raw-*` and status
+untouched. A last snapshot may have been interrupted; temp files are not
+completed evidence.
+
+### 2. Start the collector against the existing store
+
+From the frozen release directory (pin the image):
+
+```bash
+TURTLEQUANT_RESEARCH_IMAGE=turtlequant:research-collector-<YYYYMMDD> \
+  docker compose -f docker-compose.research.yml up -d --no-build
+```
+
+Wait for one snapshot and verify:
+
+```bash
+docker inspect --format '{{.State.Health.Status}}' turtlequant-research-collector
+cat /opt/turtlequant/state/research/status.json
+f=$(ls -t /opt/turtlequant/state/research/snapshot-*.json.gz | head -1)
+zcat "$f" | python3 -c 'import json,sys; s=json.load(sys.stdin); print(s["event"], s["research_schema_version"], len(s["rows"])); print(s["book_sampling"]); print({a:d.get("status") for a,d in s["deribit_smiles"].items()})'
+docker logs --tail 50 turtlequant-research-collector
+```
+
+Expect a recent `state: collecting`, a schema-2 `research_snapshot` with rows,
+books/backfill fields and captured/unavailable/error smiles as observed. Check
+the collector has no wallet environment:
+
+```bash
+docker inspect --format '{{range .Config.Env}}{{println .}}{{end}}' turtlequant-research-collector | grep -E 'POLYMARKET|PRIVATE_KEY|CLOB_API' || true
+```
+
+### 3. Attach research monitoring (live exporter only)
+
+In the active live release chain, add the read-only mount/env already declared
+in `docker-compose.live.yml`:
+`/opt/turtlequant/state/research:/opt/turtlequant/research:ro` and
+`RESEARCH_DIR=/opt/turtlequant/research`. Recreate only the live exporter,
+using the current frozen release override so fee amendments and frozen
+`src/scripts` are preserved:
+
+```bash
+cd /opt/turtlequant-app
+# Preserve the currently active live override chain; example:
+docker compose -f docker-compose.live.yml \
+  -f releases/grafana-adjustments-20261201/compose.live.yml \
+  up -d --no-build --no-deps turtlequant-grafana-exporter-live
+```
+
+Do not recreate `turtlequant-bot-live`. Verify it is still the same healthy
+container/image and its positions/order-intent journal are unchanged.
+
+Update Prometheus (outside this repo):
+
+1. Keep `job_name: turtlequant-live` targeting
+   `turtlequant-grafana-exporter-live:8004`.
+2. Remove the shadow `job_name: turtlequant` scrape job when shadow is retired
+   (or keep it only while intentionally running shadow).
+3. Copy `monitoring/prometheus-alerts.yml` to
+   `/opt/monitoring/prometheus-alerts/turtlequant.yml`, reload Prometheus, and
+   check:
+
+```bash
+docker compose -f /opt/monitoring/docker-compose.yml exec prometheus \
+  promtool check rules /etc/prometheus/alerts/turtlequant.yml
+# Verify live + research series exist, then check Grafana Research Capture row.
+curl -s http://127.0.0.1:8005/metrics | grep -E 'turtlequant_research_(up|state|last_snapshot_age_sec)'
+```
+
+The live exporter emits research metrics only when `RESEARCH_DIR` is
+configured, so a shadow exporter without that mount does not emit a false
+`research_up=0`.
+
+### 4. Verify shadow remains available on demand
+
+With the collector running, start shadow from the base Compose file only when
+needed. It uses `/opt/turtlequant/state` (independent from live-state) and has
+`RESEARCH_CAPTURE=false`:
+
+```bash
+cd /opt/turtlequant-app
+docker compose -p turtlequant-app up -d --no-build turtlequant-bot
+# verify shadow logs/state; stop it again after testing:
+docker compose -p turtlequant-app stop turtlequant-bot
+```
+
+The collector mounts only `state/research`, so shadow's trading files do not
+collide. Do not set `RESEARCH_CAPTURE=true` on a shadow sharing this research
+directory; the writer lock will reject it. If an isolated capture test is
+required, give shadow a separate `STATE_DIR` and do not point it at the
+production research store.
+
+### 5. Rollback
+
+Rollback keeps all research history; no schema or state rewrite is needed.
+
+If the collector fails after shadow is stopped:
+
+```bash
+cd /opt/turtlequant-app
+docker compose -f docker-compose.research.yml down
+# Restore the previous shadow research writer (recorded image/command;
+# override RESEARCH_CAPTURE=true if using the new base compose file).
+docker compose -p turtlequant-app \
+  -f docker-compose.yml \
+  -f releases/research-capture-20261101/compose.capture.yml \
+  up -d --no-build --no-deps turtlequant-bot
+```
+
+Then recreate the live exporter using its previous release chain with the
+research mount removed, restore the shadow Prometheus scrape job, reload rules,
+and confirm `turtlequant-bot` is the only research writer. Existing schema-2
+snapshots and the SQLite minute index remain readable by the old worker;
+`.writer.lock` is harmless.
+
+If only the live exporter change fails, recreate the exporter from the previous
+release chain without the research mount; live trading is unaffected. If the
+collector needs a restart, use `docker compose -f docker-compose.research.yml
+restart turtlequant-research-collector`; stopping it does not touch live or
+shadow trading state.
+
+## Remaining deployment risks and dependencies
+
+- **Live exporter is the metrics scrape path for research health.** If the live
+  exporter is down, both live and research alerts disappear; existing exporter
+  alerts cover that. `RESEARCH_DIR` is intentionally not mounted on the shadow
+  exporter to avoid duplicate research series.
+- **Manual Prometheus target/rule update.** Removing the shadow scrape job and
+  reloading rules is an external `/opt/monitoring` step; leaving it configured
+  after stopping shadow causes BotStale/NoScans alerts for the intentionally
+  stopped job.
+- **Strategy configuration duplication.** Collector Compose values must match
+  the bots' snapshot configuration (`ENTRY_*`, `MIN/MAX_ENTRY_HOURS`,
+  `PRICING_MODEL`, `MODEL_CONSENSUS`, `SIDES`). They are duplicated because the
+  collector is independent of both trading Compose projects.
+- **Research quota.** The store still has a hard 2 GiB quota with no automatic
+  deletion. At ~130 MB/month for smiles plus books/candles, archive/preserve
+  before the 90% alert or the collector stops capturing (trading continues).
+- **Network/egress.** The collector reads Gamma/CLOB/Deribit/Binance from
+  Helios's host address (as shadow did), not the live VPN. If a read endpoint
+  becomes geo-restricted for Helios, captured fields become explicit
+  unavailable/error evidence; live trading still uses its VPN.
+- **Evaluation history split.** `evaluate_models.py` takes one `--state-dir`;
+  historical shadow marks stay under `/opt/turtlequant/state`, new marks under
+  `/opt/turtlequant/state/live-state`. Combining both requires an operator
+  choice or a future script flag; no automatic migration is performed.
+- **Shadow on-demand capture.** Shadow can still trade/test independently, but
+  it must not enable research capture against the collector's store. The lock
+  fails closed rather than corrupting evidence.
+- **Image tag sharing.** `docker-compose.research.yml` defaults to
+  `turtlequant:local` for convenience; pin `TURTLEQUANT_RESEARCH_IMAGE` in a
+  staged release to keep collector identity independent of shadow/live rebuilds.

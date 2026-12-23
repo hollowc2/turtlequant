@@ -6,6 +6,7 @@ called. Missing data, sampling and failures are explicit evidence fields.
 """
 from __future__ import annotations
 
+import fcntl
 import gzip
 import hashlib
 import json
@@ -184,11 +185,23 @@ def write_gzip(path: Path, value: dict) -> None:
     temp.replace(path)
 
 
+def _acquire_writer_lock(directory: Path):
+    """Hold the research store's single-writer lock for the process lifetime."""
+    handle = (directory / ".writer.lock").open("a")
+    try:
+        fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        handle.close()
+        raise RuntimeError("research store is in use by another writer") from None
+    return handle
+
+
 class ResearchCapture:
     """Worker accepts snapshots without waiting for network or touching trading state."""
     def __init__(self, state_dir: Path, *, max_books=20, max_bytes=2*1024**3):
         self.directory = state_dir / "research"
         self.directory.mkdir(parents=True,exist_ok=True)
+        self._writer_lock = _acquire_writer_lock(self.directory)
         self.max_books, self.max_bytes = max_books, max_bytes
         self.pending = queue.Queue(maxsize=1)
         self.dropped = 0
@@ -197,7 +210,7 @@ class ResearchCapture:
         self.run_started_at = datetime.now(UTC).isoformat()
         source_dir = Path(__file__).resolve().parent
         self.code_hashes = {name:hashlib.sha256((source_dir/name).read_bytes()).hexdigest() for name in (
-            "research_capture.py","trader.py","probability_engine.py","barrier_research.py","vol_surface.py",
+            "research_capture.py","trader.py","market_snapshot.py","probability_engine.py","barrier_research.py","vol_surface.py",
         )}
         self.thread = threading.Thread(target=self._run, name="research-capture",daemon=True)
         self.thread.start()
@@ -279,9 +292,9 @@ class ResearchCapture:
                 used = sum(p.stat().st_size for p in self.directory.iterdir() if p.is_file())
                 if used>=self.max_bytes or shutil.disk_usage(self.directory).free < 1024**3:
                     self.dropped += 1
-                    self.write_status(state="storage_limit",bytes_used=used)
+                    self.write_status(state="storage_limit",bytes_used=used,max_bytes=self.max_bytes)
                     continue
-                self.write_status(state="capturing",snapshot_ts=snapshot["ts"])
+                self.write_status(state="capturing",snapshot_ts=snapshot["ts"],bytes_used=used,max_bytes=self.max_bytes)
                 if reader is None:
                     reader = ExecutionClient(mode="shadow")  # public data only, never wallet keys
                 if minutes is None:
@@ -293,7 +306,8 @@ class ResearchCapture:
                 write_gzip(path,result)
                 self.completed += 1
                 self.write_status(state="collecting",last_snapshot_ts=snapshot["ts"],last_file=path.name,
-                                  last_book_sampling=result["book_sampling"],minute_backfill=result["minute_backfill"])
+                                  last_book_sampling=result["book_sampling"],minute_backfill=result["minute_backfill"],
+                                  bytes_used=used,max_bytes=self.max_bytes)
             except Exception as exc:
                 self.dropped += 1
                 log.warning("Research capture failed: %s",exc)

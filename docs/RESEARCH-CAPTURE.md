@@ -5,10 +5,25 @@ shadow bot. The first capture completed successfully. See
 `docs/RESEARCH-CAPTURE-DEPLOYMENT-2026-11-01.md` for release identity,
 validation and rollback. The trading candidate remains offline-only.
 
-`RESEARCH_CAPTURE=true` / `--research-capture` enables a read-only background
-worker in shadow mode. Paper, live, and dry-run modes do not start it. Trading
-still uses the existing pricing model, consensus, sizing and exit rules. The
-offline forward/flat-IV candidate is logged only and cannot submit orders.
+## Standalone collector
+
+Production research capture now belongs to the independent collector service
+in `docker-compose.research.yml` (`scripts/research_collector.py`), not to the
+shadow bot. See `docs/RESEARCH-COLLECTOR.md` for the architecture, Helios
+staged migration/rollback and remaining dependencies. It reuses the same
+`MarketScanner`, `VolSurface`, pricing/mark-row code
+(`src/turtlequant/market_snapshot.py`) and `ResearchCapture` worker, without a
+trading loop, positions, portfolio management, wallet secrets, order execution
+or notifications. It writes the same schema-2 snapshots to the existing
+`<state-dir>/research/` store and enforces a single-writer lock.
+
+The bot flag `RESEARCH_CAPTURE=true` / `--research-capture` remains available
+for isolated shadow testing. Paper, live, and dry-run modes do not start it;
+`docker-compose.yml` now defaults it to `false` because the collector owns the
+production store. Enabling it while the collector runs fails on the research
+writer lock rather than writing concurrently. Trading still uses the existing
+pricing model, consensus, sizing and exit rules. The offline forward/flat-IV
+candidate is logged only and cannot submit orders.
 
 ## Evidence
 
@@ -100,20 +115,28 @@ Under the mounted state directory, `research/` contains:
 - `binance-raw-<asset>-<minute>-<payload hash>.json.gz`: immutable source pages.
 - `binance-minutes.sqlite`: derived minute index for coverage/touch checks.
 - `status.json`: last completion/error, run start, drops, sampling counts and
-  backfill progress. `collecting` means the last capture completed; inspect
-  timestamps and coverage fields for freshness/completeness.
+  backfill progress, plus additive `bytes_used`/`max_bytes` quota fields.
+  `collecting` means the last capture completed; inspect timestamps and
+  coverage fields for freshness/completeness. The live exporter reads it
+  read-only for `turtlequant_research_*` health/freshness metrics.
+- `.writer.lock`: held exclusively by the active capture process. A second
+  writer fails closed instead of writing the same store concurrently.
 
 No automatic deletion occurs. The worker stops adding evidence at 2 GiB of
 research storage or below 1 GiB free filesystem space, writes a storage-limit
 status, and leaves trading running. Archive/preserve evidence before changing
 the quota. Existing rotating marks are retained separately and can rotate
-faster because schema-v2 rows are larger.
+faster because schema-v2 rows are larger. Collector health, freshness, quota
+and error states are exported as `turtlequant_research_*` metrics and covered
+by `monitoring/prometheus-alerts.yml`.
 
 The bounded queue holds one pending snapshot. A busy worker can drop new
 submissions explicitly; active work can be interrupted by process shutdown.
 Atomic compressed files protect previously completed evidence. Temporary
 files from an interrupted write are not completed observations. There is no
 extra bot instance, wallet access, notification, or order operation in capture.
+The standalone collector runs without a trading bot at all; its Compose service
+mounts only the research store and has no wallet/CLOB secrets.
 
 Use these new observations as prospective evidence. The inspected October
 cohort remains development data. Evaluate multiple new expiry groups before

@@ -6,7 +6,7 @@ TurtleQuant trades crypto price markets on [Polymarket](https://polymarket.com) 
 
 A market like _"Will BTC be above $75,000 on March 30?"_ is a digital option. TurtleQuant prices it with Black-Scholes and Deribit implied volatility. When the model's probability beats the executable market price by enough, it trades the difference.
 
-It covers BTC and ETH threshold markets, from daily expiries out to year-end. That includes "above X on date", "reach / dip to X in month" and "by December 31" markets. By default it runs in Docker in **shadow mode**, where fills are simulated against real order books.
+It covers BTC and ETH threshold markets, from daily expiries out to year-end. That includes "above X on date", "reach / dip to X in month" and "by December 31" markets. Funded trading runs via `docker-compose.live.yml`. Shadow mode remains available on demand for testing simulated fills against real order books. Research capture runs independently in `docker-compose.research.yml`, without a trading bot or wallet credentials.
 
 ---
 
@@ -132,7 +132,7 @@ If a held market drops out of the scan, the bot keeps using the last quote it sa
 |------|----------|
 | `--dry-run` | Logs what it would buy or exit. Writes no files. |
 | `--paper` | Simulates fills against real bid/ask depth, up to the same limit price a live order carries (so they can be partial). |
-| `--shadow` | Paper mode plus a `shadow_quote` record for every candidate. **This is the deployed mode.** |
+| `--shadow` | Paper mode plus a `shadow_quote` record for every candidate. On-demand testing mode; the funded bot runs `--live`. |
 | `--live --i-accept-live-risk` | Sends fill-and-kill (FAK) orders through `py_clob_client_v2` and records and reconciles actual and partial fills. Also needs `--max-order-usd`. Each buy is capped by the wallet's pUSD balance. See [Live trading](docs/OPS.md#live-trading-clob-v2). |
 
 Paper and shadow modes use only public endpoints and never load a wallet key.
@@ -165,8 +165,9 @@ Runtime state lives outside the repo:
 | Path | Contents |
 |------|----------|
 | `/opt/turtlequant-app` | Checkout of this repo, including the Compose files |
-| `/opt/turtlequant/state` | Shadow-mode positions, history and the bot log |
+| `/opt/turtlequant/state` | Shadow-mode positions, history and the bot log (on-demand testing) |
 | `/opt/turtlequant/state/live-state` | Live-mode state, used by the separate `docker-compose.live.yml` project |
+| `/opt/turtlequant/state/research` | Research snapshots and Binance evidence, written only by the independent `docker-compose.research.yml` collector |
 
 Key files:
 - **`turtlequant-history.jsonl`** is the trade ledger: `open`, `close`, `partial_close`, `order` and `failed_order` events with fills and fees, plus audited `pnl_adjustment` corrections and redemption closes. It is never rotated.
@@ -184,7 +185,7 @@ See [docs/OPS.md](docs/OPS.md#state-files-and-growth) for file growth and retent
 1. **Reprice:** settle resolved positions and apply exit rules.
 2. **Scan:** update held positions and make new entries.
 
-All of its dependencies are injected. `scripts/turtlequant_bot.py` only parses arguments, wires up components and runs the loop. `tests/test_trader.py` tests the loop against a fake scanner, CLOB and spot feed.
+All of its dependencies are injected. `scripts/turtlequant_bot.py` only parses arguments, wires up components and runs the loop. `tests/test_trader.py` tests the loop against a fake scanner, CLOB and spot feed. Pricing and mark-snapshot construction live in `src/turtlequant/market_snapshot.py`, shared with the standalone `scripts/research_collector.py` so its probabilities and inputs match the bot. See [docs/RESEARCH-COLLECTOR.md](docs/RESEARCH-COLLECTOR.md).
 
 ---
 
@@ -202,7 +203,13 @@ The Grafana exporter publishes shadow-soak quality metrics:
 | `turtlequant_order_book_source_total` |
 | `turtlequant_vol_source_total` |
 
-Before enabling live trading, run a shadow soak. Then review the **Phase 1 Shadow Soak** row in Grafana and the Prometheus alerts.
+The live exporter also exports research collector health and freshness
+(`turtlequant_research_*`) from the independent collector's `status.json`; see
+[docs/RESEARCH-COLLECTOR.md](docs/RESEARCH-COLLECTOR.md).
+
+Shadow is on demand now. When testing a change, run a shadow soak and review the
+**Phase 1 Shadow Soak** row in Grafana and the Prometheus alerts. Production
+research capture continues through the collector while shadow is stopped.
 
 ---
 

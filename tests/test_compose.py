@@ -128,3 +128,47 @@ def test_live_bot_signs_as_a_deposit_wallet_with_a_funder_from_the_env():
     env = _live_service("turtlequant-bot-live")
     assert 'POLYMARKET_SIGNATURE_TYPE: "${POLYMARKET_SIGNATURE_TYPE:-3}"' in env
     assert 'POLYMARKET_FUNDER: "${POLYMARKET_FUNDER:-}"' in env
+
+
+def _research() -> str:
+    return (ROOT / "docker-compose.research.yml").read_text()
+
+
+def _research_service(name: str) -> str:
+    match = re.search(rf"^  {re.escape(name)}:\n((?:    .*\n|\s*\n|  #.*\n)*)", _research(), re.M)
+    assert match, f"{name} not found"
+    return match.group(1)
+
+
+def test_research_collector_is_an_independent_read_only_service():
+    assert re.search(r"^name: turtlequant-research$", _research(), re.M)
+    service = _research_service("turtlequant-research-collector")
+    assert re.search(r"^    init: true$", service, re.M)
+    assert re.search(r'^    container_name: turtlequant-research-collector$', service, re.M)
+    assert "scripts/research_collector.py" in service
+    mounts = re.findall(r"^      - (/opt/turtlequant/\S+)$", service, re.M)
+    assert mounts == ["/opt/turtlequant/state/research:/app/state/research"]
+    assert "/opt/turtlequant/state:" not in service
+    for forbidden in ("POLYMARKET", "PRIVATE_KEY", "CLOB_API", "CLOB_", "FUNDER", "DISCORD", "WEBHOOK"):
+        assert forbidden not in service, forbidden
+
+
+def test_only_one_research_writer_is_enabled_by_default():
+    assert re.search(r'^      RESEARCH_CAPTURE: "false"$', (ROOT / "docker-compose.yml").read_text(), re.M)
+    assert re.search(r'^      RESEARCH_CAPTURE: "false"$', _live(), re.M)
+    assert "RESEARCH_CAPTURE" not in _research()
+
+
+def test_shadow_remains_an_independent_on_demand_service():
+    services = _block((ROOT / "docker-compose.yml").read_text(), "services:")
+    bot = re.search(r"^  turtlequant-bot:\n((?:    .*\n|\s*\n|  #.*\n)*)", services, re.M).group(1)
+    assert '"--shadow"' in bot
+    assert "/opt/turtlequant/state:/app/state" in bot
+    assert re.search(r'^      RESEARCH_CAPTURE: "false"$', bot, re.M)
+    assert "/opt/turtlequant/state/live-state" not in bot
+
+
+def test_live_exporter_reads_research_status_read_only():
+    exporter = _live_service("turtlequant-grafana-exporter-live")
+    assert re.search(r"^      - /opt/turtlequant/state/research:/opt/turtlequant/research:ro$", exporter, re.M)
+    assert re.search(r'^      RESEARCH_DIR: "/opt/turtlequant/research"$', exporter, re.M)
