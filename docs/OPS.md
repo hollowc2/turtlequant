@@ -75,7 +75,7 @@ The exporter is built from the same lockfile as the bot. It mounts only `src/` a
 | Grafana dashboard | `grafana/dashboards/turtlequant.json`, provisioned by `/opt/monitoring` (provider `turtlequant`) |
 | Prometheus scrape | Job `turtlequant-live` → `turtlequant-grafana-exporter-live:8004` on `monitoring_net`; shadow job `turtlequant` removed 2026-12-23 |
 | Alert rules | `/opt/monitoring/prometheus-alerts/turtlequant.yml` (repo copy: `monitoring/prometheus-alerts.yml`) |
-| Notifications | Alertmanager in `/opt/monitoring` sends TurtleQuant alerts only to the Discord errors (infra) channel, never the trade channel. Shadow-soak alerts appear only in Prometheus and Grafana |
+| Notifications | Alertmanager in `/opt/monitoring` sends TurtleQuant alerts to the Discord warnings or errors (infra) channels, based on severity and failure type |
 
 Research capture runs in its own Compose project, `docker-compose.research.yml`
 (`turtlequant-research-collector`), independent of live and historical shadow. It was
@@ -91,16 +91,18 @@ alerts keep working; the **Scan Quality** row reports live scan metrics, the
 
 ### Discord messages and errors
 
-`turtlequant-discord-logs` forwards warnings, errors and critical messages to
-the Discord errors (infra) channel, labeling each batch `LIVE` or `SHADOW`. Routine scan, repricing
+`turtlequant-discord-logs` forwards ordinary warnings to the Discord warnings
+channel, and errors, critical messages and warning-level failures to the errors
+(infra) channel, labeling each batch `LIVE` or `SHADOW`. Routine scan, repricing
 and HTTP success messages stay in the bot logs. This independent
 Compose project reads the rotating logs without restarting either trading
 bot. Existing fill notifications retain their own webhook.
 
 The Helios release is `/opt/turtlequant-app/releases/discord-msg-20261206`.
 It contains `docker-compose.notifications.yml`, `scripts/discord_logs.py`,
-`notification-state/cursors.json` and the mode-600 credential file
-`notification-secrets/discord-msg-webhook`. Never commit the credential.
+`notification-state/cursors.json` and mode-600 credential files
+`notification-secrets/discord-msg-webhook` and
+`notification-secrets/discord-warnings-webhook`. Never commit the credentials.
 The service runs as UID/GID 1001, matching the release owner on Helios, with
 read-only bot state and no wallet environment variables or Docker socket.
 
