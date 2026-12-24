@@ -118,23 +118,11 @@ docker compose -f /opt/turtlequant-app/releases/discord-msg-20261206/docker-comp
 docker compose -f /opt/turtlequant-app/releases/discord-msg-20261206/docker-compose.notifications.yml stop discord-logs
 ```
 
-### Live vs Shadow row
+### Dashboard rows
 
-Below **Account**, this row compares live with historical shadow series and ignores the **Strategy** selector. Shadow history is frozen at 2026-12-23; live is an execution test, so the question is whether live's decisions and fills matched shadow's, not whether it makes money.
+The provisioned dashboard has visible rows **Status & Safety**, **Portfolio**, **Open Positions**, and **Trade Performance**, followed by collapsed drill-down rows **Position Breakdown & Lifecycle**, **Execution & Order Health**, **Scan Quality**, and **Research Capture & Ops**.
 
-| Panel | Watch for |
-|-------|-----------|
-| Return Since Start | The two lines drifting apart. Both are marked equity over starting capital, so $100 and $1,000 compare directly |
-| Wallet vs Books (Live) | The wallet (`turtlequant_wallet_collateral_usd`, read by the live bot each scan) tracking NAV minus open cost. Value awaiting redemption isn't spendable until redeemed by hand |
-| Decision Funnel per Hour | Shadow solid, live dashed, one color per stage. Up to *executable* the two should agree; a gap means live decided differently |
-| Size-Floor Outcomes per Hour | Why live skipped or resized entries shadow took: rounded up to the 5-share minimum, below it, or capped by asset or wallet |
-| Order Integrity | Anything above zero: outstanding order intents, failed orders, broker failures |
-| Live Fills vs Shadow | Each recent live fill beside shadow's fill on the same market and side within 24h: entry prices, price and slippage gaps, and size as a share of each bot's NAV |
-
-After shadow retirement, the Live vs Shadow row keeps historical shadow
-comparisons; new live fills show live-only columns. Historical shadow fills
-remain readable from `/opt/turtlequant/state`. The research store is
-independent (`docker-compose.research.yml`), so it continues regardless.
+The former **Live vs Shadow** row was removed in the dashboard redesign. Historical shadow fills remain readable from `/opt/turtlequant/state`; the live exporter still computes its live-vs-shadow pairing metrics for comparison tooling. The research store is independent (`docker-compose.research.yml`), so it continues regardless.
 
 The funnel counts come from `scan_summary` (`turtlequant_scan_outcomes_total{outcome}`, a fixed set of counters). They're per scan, so a market that stays a candidate counts on every scan.
 
@@ -451,7 +439,7 @@ December 21 accounting fixes — and adds the read-only research mount and `RESE
 Recreating the exporter from the `pending-dust-20261221` chain alone keeps trading/accounting
 code but removes research metrics. The shadow exporter and continuous shadow trading were retired on 2026-12-23.
 
-The live exporter reads shadow's history (`PAIR_STATE_DIR`) only to pair each live fill with shadow's for the **Live vs Shadow** row. It gets no wallet secrets and never calls the wallet. The wallet balance it exports is the one the live bot reads once per scan and saves in `turtlequant-risk.json`. If a read fails, the last good balance stays and `turtlequant_wallet_balance_age_sec` grows. When shadow is stopped, pairing still returns the live side and shows live-only columns; the exporter does not fail if shadow history is absent. The live exporter also reads research `status.json` read-only for collector health/freshness metrics.
+The live exporter reads shadow's history (`PAIR_STATE_DIR`) only to pair each live fill with shadow's for the live-vs-shadow exporter metrics. It gets no wallet secrets and never calls the wallet. The wallet balance it exports is the one the live bot reads once per scan and saves in `turtlequant-risk.json`. If a read fails, the last good balance stays and `turtlequant_wallet_balance_age_sec` grows. When shadow is stopped, pairing still returns the live side and shows live-only columns; the exporter does not fail if shadow history is absent. The live exporter also reads research `status.json` read-only for collector health/freshness metrics.
 
 Research evaluation after shadow retirement (services removed 2026-12-23): `scripts/evaluate_models.py` still
 reads `turtlequant-marks.jsonl`; use `/opt/turtlequant/state/live-state` for new
@@ -466,7 +454,7 @@ Then add a scrape job to `/opt/monitoring/prometheus.yml` and reload Prometheus:
       - targets: ["turtlequant-grafana-exporter-live:8004"]
 ```
 
-Add it only when live is deployed: a job with no exporter fires TurtleQuantExporterUnreachable. In Grafana, the **Strategy** selector offers Live only (shadow series are frozen at 2026-12-23), except for the [Live vs Shadow row](#live-vs-shadow-row), which shows both when shadow history exists.
+Add it only when live is deployed: a job with no exporter fires TurtleQuantExporterUnreachable. In Grafana, the **Strategy** selector offers Live only (shadow series are frozen at 2026-12-23).
 
 To stop live:
 
