@@ -214,11 +214,14 @@ class PositionManager:
         """Positions still exposed to price moves; resolved claims only await redemption."""
         return [p for p in self._positions.values() if p.status != "pending_redemption"]
 
+    def expiry_headroom_usd(self, expiry: datetime) -> float:
+        """Remaining USD allowed on ``expiry``'s calendar date under the per-expiry cap."""
+        cap = self.max_per_expiry_pct * self.current_nav
+        return max(0.0, cap - self.expiry_exposure(expiry))
+
     def has_expiry_headroom(self, expiry: datetime, size_usd: float) -> bool:
         """Returns True if adding size_usd does not breach per-expiry NAV cap."""
-        current = self.expiry_exposure(expiry)
-        cap = self.max_per_expiry_pct * self.current_nav
-        return (current + size_usd) <= cap
+        return size_usd <= self.expiry_headroom_usd(expiry) + 1e-12
 
     def open_position(self, position: Position) -> None:
         self._positions[position.market_id] = position

@@ -1433,3 +1433,87 @@ def test_bot_run_pass_catches_transient_errors_and_default_max_iv_age():
     bot._run_pass("scan", lambda: (_ for _ in ()).throw(RuntimeError("transient spot failure")))
     with pytest.raises(StatePersistenceError):
         bot._run_pass("scan", lambda: (_ for _ in ()).throw(StatePersistenceError("disk full")))
+
+
+def test_rounding_up_into_worse_ask_recomputes_edge_and_rejects(tmp_path):
+    kelly_usd, limit = kelly_entry(tmp_path / "probe")
+    # Top ask covers raw/preliminary Kelly cleanly at 0.41; rounding up to 1.8x Kelly
+    # walks into the 0.75 second ask and drags the fee-inclusive edge below 5%.
+    top_shares = (1.25 * kelly_usd) / 0.41
+    clob = FakeClob(
+        bids=((0.39, 500),),
+        asks=((0.41, top_shares), (0.75, 500)),
+        min_size=min_size_costing(1.8 * kelly_usd, limit),
+    )
+    trader = make_trader(tmp_path, clob=clob)
+
+    stats = trader.scan()
+
+    assert not trader.positions.has_position("m-1")
+    assert stats["min_order_rounded"] == 1
+    assert stats["ask_erased_edge"] == 1
+    sig = [e for e in events(tmp_path, DIAGNOSTICS_JSONL) if e["event"] == "signal_evaluation"][0]
+    assert sig["ask_erased_edge"] is True
+    assert sig["executable_price"] > 0.47
+
+
+def test_scan_ranks_stronger_faster_candidate_ahead_of_earlier_listed_market(tmp_path):
+    # Listed first: longer hold (80d) and smaller edge (ask 0.44).
+    # Listed second: shorter hold (10d) and bigger edge (ask 0.34).
+    slow = market(bid=0.42, ask=0.44, market_id="m-slow", days=80)
+    slow.yes_token_id, slow.no_token_id = "yes-slow", "no-slow"
+    fast = market(bid=0.32, ask=0.34, market_id="m-fast", days=10)
+    fast.yes_token_id, fast.no_token_id = "yes-fast", "no-fast"
+
+    class MultiBookClob(FakeClob):
+        def get_order_book(self, token_id):
+            if token_id == "yes-slow":
+                return {"bids": [{"price": "0.42", "size": "500"}], "asks": [{"price": "0.44", "size": "500"}]}
+            return {"bids": [{"price": "0.32", "size": "500"}], "asks": [{"price": "0.34", "size": "500"}]}
+
+    # Asset exposure cap leaves room for one ~$20 position: m-fast must win it.
+    trader = make_trader(
+        tmp_path,
+        scanner=FakeScanner([slow, fast]),
+        clob=MultiBookClob(),
+        max_asset_exposure_pct=0.025,  # $25 cap on $1000 NAV
+        max_order_usd=25.0,
+    )
+
+    trader.scan()
+
+    assert trader.positions.has_position("m-fast")
+    assert not trader.positions.has_position("m-slow")
+
+
+def test_expiry_cap_shrinks_entry_instead_of_binary_rejecting(tmp_path):
+    expiry = datetime.now(UTC) + timedelta(days=90)
+    m = market(bid=0.39, ask=0.41, market_id="m-2", days=90)
+    m.resolution_time = expiry
+    trader = make_trader(tmp_path, scanner=FakeScanner([m]))
+    # Existing position consumes $120 of the $150 (15% of $1000) per-expiry cap,
+    # leaving $30 headroom. Uncapped Kelly wants ~$42 -> shrink to $30 instead of skipping.
+    trader.positions.open_position(make_position(
+        market_id="m-existing", question="q", asset="btc", strike=90_000, expiry=expiry,
+        option_type="european", yes_token_id="yes-old", yes_price=0.5, size_usd=120.0, model_prob=0.6,
+    ))
+
+    trader.scan()
+
+    pos = trader.positions.get_position("m-2")
+    assert pos is not None
+    assert pos.size_usd == pytest.approx(30.0)
+
+
+def test_max_order_usd_caps_preliminary_walk_on_thin_top_of_book(tmp_path):
+    # Top ask has $15 at 0.41 (healthy ~9% edge); second ask is 0.65 (no edge).
+    # Uncapped Kelly (~$45) would walk into 0.65 and abort; max_order_usd=$10 must fill cleanly at 0.41.
+    clob = FakeClob(bids=((0.39, 500),), asks=((0.41, 15.0 / 0.41), (0.65, 500)))
+    trader = make_trader(tmp_path, clob=clob, max_order_usd=10.0)
+
+    trader.scan()
+
+    pos = trader.positions.get_position("m-1")
+    assert pos is not None
+    assert pos.size_usd == pytest.approx(10.0)
+    assert pos.entry_price == pytest.approx(0.41)
