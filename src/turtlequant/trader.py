@@ -49,7 +49,6 @@ from turtlequant.market_snapshot import (
     mark_row,
     price_market,
     range_legs,
-    raw_smiles,
 )
 from turtlequant.order_intents import OrderIntentLedger
 from turtlequant.order_reconciliation import (
@@ -327,7 +326,6 @@ class Trader:
         notify_entry: Callable[..., Any] | None = None,
         notify_exit: Callable[..., Any] | None = None,
         running: Callable[[], bool] = lambda: True,
-        research_submit: Callable[[dict[str, object]], Any] | None = None,
         redemptions=None,
         auto_redeem: bool = False,
     ) -> None:
@@ -343,7 +341,6 @@ class Trader:
         self.notify_entry = notify_entry or (lambda *_a, **_k: None)
         self.notify_exit = notify_exit or (lambda *_a, **_k: None)
         self.running = running
-        self.research_submit = research_submit
         self.redemptions = redemptions
         self.auto_redeem = auto_redeem
         self.reprice_errors = 0  # data-plane errors since the last scan summary
@@ -963,13 +960,6 @@ class Trader:
                 market_data_at=market_data_at,
             )
             self.record({**snapshot, "rows": [self._persisted_mark_row(row) for row in self._marks]})
-            if self.research_submit is not None:  # research reads every row's full contract
-                try:
-                    # Raw Deribit smiles go to research only; marks stay their size.
-                    self.research_submit({**snapshot, "deribit_smiles": self._raw_smiles()})
-                except Exception as exc:
-                    logger.warning("Research capture submit failed: %s", exc)
-                    _inc(stats, "research_submit_errors")
         self._marks = None
         self.positions.flush()  # held positions' quotes from this scan, in one write
         if self.live:
@@ -984,10 +974,6 @@ class Trader:
         self.risk.record_scan(errors=int(stats["market_errors"]), attempted=int(stats["parse_attempted"]))
         self.record(stats)
         return stats
-
-    def _raw_smiles(self) -> dict[str, object]:
-        """Each asset's raw Deribit smile, or why it is missing; never raises."""
-        return raw_smiles(self.vol_surfaces)
 
     def _persisted_mark_row(self, row: dict[str, object]) -> dict[str, object]:
         """``row`` as written to the marks file: its description only when due."""

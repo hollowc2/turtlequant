@@ -93,10 +93,9 @@ def test_live_takes_no_legacy_wallet_aliases():
         assert not re.search(rf"^      {alias}", _live(), re.M), alias
 
 
-def test_live_exporter_reads_shadow_state_read_only_for_fill_pairing():
-    exporter = re.search(r"^  turtlequant-grafana-exporter-live:\n((?:    .*\n|\s*\n)*)", _live(), re.M).group(1)
-    assert re.search(r"^      - /opt/turtlequant/state:/opt/turtlequant/shadow-state:ro$", exporter, re.M)
-    assert re.search(r'^      PAIR_STATE_DIR: "/opt/turtlequant/shadow-state"$', exporter, re.M)
+def test_live_exporter_state_mounts_are_read_only():
+    exporter = _live_service("turtlequant-grafana-exporter-live")
+    assert "shadow-state" not in exporter and "PAIR_STATE_DIR" not in exporter
     # Every state mount on the exporter is read-only.
     for mount in re.findall(r"^      - (/opt/turtlequant/\S+)$", exporter, re.M):
         assert mount.endswith(":ro"), mount
@@ -153,8 +152,8 @@ def test_research_collector_is_an_independent_read_only_service():
         assert forbidden not in service, forbidden
 
 
-def test_only_one_research_writer_is_enabled_by_default():
-    assert re.search(r'^      RESEARCH_CAPTURE: "false"$', _live(), re.M)
+def test_in_bot_research_capture_is_not_wired_into_compose():
+    assert "RESEARCH_CAPTURE" not in _live()
     assert "RESEARCH_CAPTURE" not in _research()
 
 

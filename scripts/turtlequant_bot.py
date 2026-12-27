@@ -364,12 +364,6 @@ def main() -> None:
         help="Ignore Deribit IV older than this and block entries (0 = no limit)",
     )
     parser.add_argument(
-        "--research-capture",
-        action=argparse.BooleanOptionalAction,
-        default=os.getenv("RESEARCH_CAPTURE", "").lower() in ("1", "true", "yes"),
-        help="Asynchronously capture read-only research books and Binance barrier evidence (shadow only)",
-    )
-    parser.add_argument(
         "--marks-interval-secs",
         type=float,
         default=float(os.getenv("MARKS_INTERVAL_SECS", "900")),
@@ -506,10 +500,6 @@ def main() -> None:
         risk_controls.rebuild_daily_loss(load_history(state_dir))
     discord = DiscordTrades(state_dir, execution_mode)
     notifier = NotificationQueue()
-    research = None
-    if args.research_capture and not args.dry_run and execution_mode == "shadow":
-        from turtlequant.research_capture import ResearchCapture
-        research = ResearchCapture(state_dir)
 
     redemptions = None
     if execution_mode == "live" and persist:
@@ -557,7 +547,6 @@ def main() -> None:
             notify_exit, discord, pos, price, pnl, reason
         ),
         running=lambda: running,
-        research_submit=research.submit if research else None,
     )
 
     logger.info("=== TurtleQuant Bot ===")

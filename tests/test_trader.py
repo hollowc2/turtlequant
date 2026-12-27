@@ -1314,13 +1314,11 @@ def test_scan_evaluates_the_entry_gate_only_for_candidates(tmp_path):
     assert len(calls) == 1  # scan()'s own evaluation, for the log and the exporter
 
 
-def test_marks_write_a_market_description_once_a_day_but_research_gets_it_every_time(tmp_path):
+def test_marks_write_a_market_description_once_a_day(tmp_path):
     rules = "This market resolves Yes if the Binance BTC/USDT 1 minute candle ..."
     held = market()
     held.raw = {**held.raw, "description": rules}
     trader = make_trader(tmp_path, scanner=FakeScanner([held]), entry_threshold=0.99, marks_interval_secs=1)
-    submitted = []
-    trader.research_submit = submitted.append
 
     trader.scan()
     trader._last_marks_at = 0.0  # next scan is due for a snapshot
@@ -1330,7 +1328,6 @@ def test_marks_write_a_market_description_once_a_day_but_research_gets_it_every_
     digest = hashlib.sha256(rules.encode()).hexdigest()
     assert first["description"] == rules and first["description_sha256"] == digest
     assert "description" not in second and second["description_sha256"] == digest
-    assert [s["rows"][0]["contract"]["description"] for s in submitted] == [rules, rules]
 
     trader._descriptions_written["m-1"] = (digest, 0.0)  # a day later: written again
     trader._last_marks_at = 0.0
