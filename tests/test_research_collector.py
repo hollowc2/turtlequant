@@ -50,18 +50,18 @@ def _spot_source(symbols):
 
 
 def test_collector_snapshot_matches_trader_marks_inputs(tmp_path):
-    from test_trader import FakeScanner, FakeVol, market, make_trader
+    from test_trader import FakeScanner, FakeVol, events, market, make_trader
+
+    from turtlequant.history import MARKS_JSONL
 
     trader_vol = FakeVol(smile=(0.5, -0.000001, 84_500.0))
     active = market()
     trader = make_trader(
-        tmp_path, scanner=FakeScanner([active]), vol=trader_vol, dry_run=True, pricing_model="smile",
+        tmp_path, scanner=FakeScanner([active]), vol=trader_vol, pricing_model="smile",
         model_consensus=True, sides=("YES", "NO"), min_entry_hours=168, max_entry_hours=2160,
     )
-    submitted: list[dict] = []
-    trader.research_submit = submitted.append
     assert trader.scan() is not None
-    (trader_snapshot,) = submitted
+    (trader_snapshot,) = events(tmp_path, MARKS_JSONL)
 
     capture = RecordingCapture()
     collector = ResearchCollector(
@@ -74,10 +74,12 @@ def test_collector_snapshot_matches_trader_marks_inputs(tmp_path):
     assert collector.capture_once()
     (snapshot,) = capture.submitted
 
-    assert set(snapshot) == set(trader_snapshot)
+    assert set(snapshot) == set(trader_snapshot) | {"deribit_smiles"}
     for key in ("event", "schema_version", "pricing_model", "spots", "entry_window_hours",
-                "entry_threshold", "sides", "model_consensus", "deribit_smiles"):
-        assert snapshot[key] == trader_snapshot[key], key
+                "entry_threshold", "sides", "model_consensus"):
+        expected = tuple(trader_snapshot[key]) if key == "sides" else trader_snapshot[key]
+        assert snapshot[key] == expected, key
+    assert "deribit_smiles" in snapshot
     assert snapshot["market_data_at"] and trader_snapshot["market_data_at"]
     assert len(snapshot["rows"]) == len(trader_snapshot["rows"]) == 1
     collector_row, trader_row = snapshot["rows"][0], trader_snapshot["rows"][0]

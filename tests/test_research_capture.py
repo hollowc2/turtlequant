@@ -137,12 +137,10 @@ def test_compressed_evidence_is_atomic_and_never_replaced(tmp_path):
     assert not list(tmp_path.glob("*.tmp"))
 
 
-def test_marks_include_replay_inputs_and_capture_failure_does_not_change_trades(tmp_path):
+def test_marks_include_replay_inputs_without_changing_trades(tmp_path):
     from test_trader import FakeVol, make_trader, events
     from turtlequant.history import MARKS_JSONL
-    def fail(_snapshot): raise RuntimeError("capture unavailable")
     trader=make_trader(tmp_path,vol=FakeVol(smile=(.5,-.000001,84500.)))
-    trader.research_submit=fail
     result=trader.scan()
     saved=events(tmp_path,MARKS_JSONL)[0]
     r=saved["rows"][0]
@@ -150,7 +148,7 @@ def test_marks_include_replay_inputs_and_capture_failure_does_not_change_trades(
     assert r["sigma_legacy"]==.6 and r["sigma_smile"]==.5
     assert r["forward"]==84500 and r["dsigma_dk"]==-.000001 and r["valued_at"]
     assert r["candidate_p_yes"] is None  # European market: not a touch candidate
-    assert result["research_submit_errors"]==1 and result["market_errors"]==0
+    assert result["market_errors"]==0
     assert trader.positions.has_position("m-1")
 
 
@@ -218,10 +216,12 @@ def test_captured_rows_rebuild_the_surface_the_bot_priced_with(monkeypatch):
     assert rebuilt.smile(50_000, 52_000, expiry) == pytest.approx(priced)
 
 
-def test_research_gets_raw_smiles_but_marks_do_not(tmp_path):
-    from test_trader import FakeVol, events, make_trader
+def test_research_snapshot_gets_raw_smiles_but_marks_do_not(tmp_path):
+    from test_research_collector import RecordingCapture, _config, _spot_source
+    from test_trader import FakeScanner, FakeVol, events, make_trader, market
 
     from turtlequant.history import MARKS_JSONL
+    from turtlequant.research_collector import ResearchCollector
 
     class SmileVol(FakeVol):
         def raw_smile(self):
@@ -231,16 +231,21 @@ def test_research_gets_raw_smiles_but_marks_do_not(tmp_path):
         def raw_smile(self):
             raise RuntimeError("boom")
 
-    trader = make_trader(tmp_path, vol=SmileVol(smile=(.5, -.000001, 84500.)))
-    trader.vol_surfaces["eth"] = BrokenVol()
-    submitted = []
-    trader.research_submit = submitted.append
+    vol = SmileVol(smile=(.5, -.000001, 84500.))
+    trader = make_trader(tmp_path, vol=vol)
+    assert trader.scan() is not None
+    assert "deribit_smiles" not in events(tmp_path, MARKS_JSONL)[0]
 
-    result = trader.scan()
+    capture = RecordingCapture()
+    collector = ResearchCollector(
+        _config(),
+        scanner=FakeScanner([market()]),
+        vol_surfaces={"btc": vol, "eth": BrokenVol()},
+        capture=capture,
+        spot_source=_spot_source,
+    )
+    assert collector.capture_once()
 
-    (research,) = submitted
+    (research,) = capture.submitted
     assert research["deribit_smiles"]["btc"]["rows"] is DERIBIT_ROWS
     assert research["deribit_smiles"]["eth"] == {"status": "error", "error_type": "RuntimeError"}
-    assert "deribit_smiles" not in events(tmp_path, MARKS_JSONL)[0]
-    assert result.get("research_submit_errors", 0) == 0
-    assert result["market_errors"] == 0
