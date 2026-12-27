@@ -126,6 +126,8 @@ services:
       SIDES: "yes,no"
       # Hold to resolution unless the bid, net of fee, beats the model.
       EXIT_RULE: "ev"
+      # Block new entries and hold EV exits if Deribit IV is older than 15m.
+      MAX_IV_AGE_SECS: "900"
       # Research capture runs in its own independent service
       # (docker-compose.research.yml), not in the trading bot.
       RESEARCH_CAPTURE: "false"

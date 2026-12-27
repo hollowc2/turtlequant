@@ -48,8 +48,20 @@ class OrderIntent:
 
 class OrderIntentLedger:
     def __init__(self, path: Path) -> None:
-        self.db = sqlite3.connect(path)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        # Keep rollback-journal mode (not WAL) so read-only containers (such as
+        # the exporter's :ro mount) can open the journal with ?mode=ro.
+        self.db = sqlite3.connect(path, timeout=10.0)
+        self.db.execute("PRAGMA synchronous=FULL")
+        self.db.execute("PRAGMA busy_timeout=10000")
         self._migrate()
+        self.db.commit()
+        from .state_lock import fsync_directory
+
+        fsync_directory(path.parent)
+
+    def close(self) -> None:
+        self.db.close()
 
     def _migrate(self) -> None:
         row = self.db.execute("SELECT sql FROM sqlite_master WHERE type='table' AND name='order_intent'").fetchone()

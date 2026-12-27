@@ -17,6 +17,7 @@ import time
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime
+from decimal import ROUND_FLOOR, Decimal, InvalidOperation
 from pathlib import Path
 from typing import Any
 
@@ -28,6 +29,8 @@ from turtlequant.clob_execution import (
     FillEstimate,
     OrderBook,
     estimate_buy_fill,
+    estimate_sell_fill,
+    order_limit,
 )
 from turtlequant.data.binance import ASSET_TO_SYMBOL, fetch_latest_closes
 from turtlequant.history import append_history
@@ -221,6 +224,44 @@ def entry_limit_price(model_prob: float, entry_threshold: float) -> float:
     return min(0.99, model_prob - entry_threshold)
 
 
+def ev_exit_min_price(
+    model_prob: float, margin: float, fee: FeeSchedule, *, tick_size: str = ""
+) -> float | None:
+    """Lowest bid ``p`` where ``p - fee(1, p) >= model_prob + margin``, rounded up to tick.
+
+    Returns None when no valid outcome-token price (< 1.0) clears the EV bar.
+    Rounding up to ``tick_size`` guarantees that ``order_limit`` (which rounds
+    down to the tick) cannot fill a level below the EV floor.
+    """
+    target = model_prob + margin
+    if target >= 1.0 or 1.0 - fee.fee(1.0, 1.0) < target:
+        return None
+    lo = max(0.0, target)
+    if lo - fee.fee(1.0, lo) >= target:
+        hi = lo
+    else:
+        hi = 1.0
+        for _ in range(40):
+            mid = 0.5 * (lo + hi)
+            if mid - fee.fee(1.0, mid) >= target:
+                hi = mid
+            else:
+                lo = mid
+    if tick_size:
+        try:
+            tick = Decimal(tick_size)
+        except InvalidOperation:
+            tick = Decimal(0)
+        if tick > 0:
+            floor_dec = (Decimal(str(hi)) / tick).to_integral_value(rounding=ROUND_FLOOR) * tick
+            floor_p = float(floor_dec)
+            if floor_p > 0.0 and floor_p - fee.fee(1.0, floor_p) >= target - 1e-12:
+                hi = floor_p
+            else:
+                hi = float(floor_dec + tick)
+    return hi if 0.0 < hi < 1.0 else None
+
+
 def min_buy_usd(book: OrderBook, limit_price: float) -> float:
     """Smallest buy the exchange accepts: $1, and enough for ``book``'s minimum shares.
 
@@ -385,7 +426,9 @@ class Trader:
                 for event in recovered:
                     if event["event"] in ("close", "partial_close"):
                         self.risk.record_realized_pnl(event["pnl"])
-                self.risk.record_equity(self.positions.marked_equity())
+            if recovered:
+                # The ambiguous broker order actually filled; reset the failure streak.
+                self.risk.record_success(self.positions.marked_equity())
             self.intents.reconcile(intent.id)
             self.record(
                 {
@@ -658,14 +701,30 @@ class Trader:
                     pos.market_id[:16], reason, shares, book.min_order_size,
                 )
             return None
+        fee = self.executor.get_market_fee(pos.condition_id, pos.token_id)
+        fee_schedule = fee if fee is not None else DEFAULT_CRYPTO_FEE
+        min_price: float | None = None
+        if self.config.exit_rule == "ev":
+            min_price = ev_exit_min_price(
+                model_prob, self.config.exit_margin, fee_schedule, tick_size=book.tick_size
+            )
+            if min_price is None:
+                return None
+            if book.source == "clob" and book.min_order_size > 0:
+                fillable = estimate_sell_fill(book, shares, order_limit(min_price, book.tick_size)).filled_shares
+                if fillable < book.min_order_size:
+                    logger.info(
+                        "[EXIT_UNFILLED] %s %s: %.2f fillable shares at >= %.4f under %g-share minimum",
+                        pos.market_id[:16], reason, fillable, min_price, book.min_order_size,
+                    )
+                    return None
         intent_id = (
             self.intents.pending(pos.market_id, pos.token_id, "SELL", shares)
             if self.intents is not None and self.live
             else None
         )
-        fee = self.executor.get_market_fee(pos.condition_id, pos.token_id)
         result = self.executor.sell(  # whichever outcome token is held
-            pos.token_id, shares, book, fee=fee if fee is not None else DEFAULT_CRYPTO_FEE,
+            pos.token_id, shares, book, min_price=min_price, fee=fee_schedule,
             condition_id=pos.condition_id,
         )
         self.journal_result(intent_id, result)
@@ -925,6 +984,8 @@ class Trader:
 
         pos = self.positions.get_position(market.market_id)
         if pos is not None:
+            if pos.status == "pending_redemption":
+                return
             held = side_quote(market, pos.outcome, model_prob)
             self.positions.record_market_data(
                 market.market_id,

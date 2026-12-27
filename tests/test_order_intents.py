@@ -299,3 +299,24 @@ def test_recovery_reads_live_trade_records_as_decimal_shares(tmp_path):
     assert (pos.size_usd, pos.token_size) == (1.89, 6.116505)
     assert pos.entry_fee_usd == 0.01305  # Truncated to 5 decimals, as the finalized pUSD receipt charged.
     assert ledger.outstanding() == []
+
+
+def test_ledger_sets_durability_pragmas_and_allows_readonly_readers(tmp_path):
+    import sqlite3
+
+    path = tmp_path / "nested" / "intents.sqlite3"
+    ledger = OrderIntentLedger(path)
+    try:
+        assert ledger.db.execute("PRAGMA synchronous").fetchone()[0] == 2  # FULL
+        assert ledger.db.execute("PRAGMA busy_timeout").fetchone()[0] >= 10000
+        # Non-WAL rollback journal keeps ?mode=ro working on read-only Docker mounts.
+        assert ledger.db.execute("PRAGMA journal_mode").fetchone()[0].lower() != "wal"
+
+        ledger.pending("m-1", "t-1", "BUY", 5.0)
+        ro = sqlite3.connect(f"{path.resolve().as_uri()}?mode=ro", uri=True, timeout=1.0)
+        try:
+            assert ro.execute("SELECT COUNT(*) FROM order_intent").fetchone()[0] == 1
+        finally:
+            ro.close()
+    finally:
+        ledger.close()
