@@ -84,6 +84,8 @@ class PchipSmile:
             dw = np.zeros(n)
             if n == 2:
                 dw[:] = delta[0]
+                dw[0] = min(max(float(dw[0]), -LEE_WING_BOUND), 0.0)
+                dw[-1] = min(max(float(dw[-1]), 0.0), LEE_WING_BOUND)
             else:
                 for i in range(1, n - 1):
                     if delta[i - 1] * delta[i] > 0.0:

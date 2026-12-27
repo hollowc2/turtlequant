@@ -534,7 +534,7 @@ def convex_smile(
     *,
     bid_ivs: Sequence[float] | np.ndarray | None = None,
     ask_ivs: Sequence[float] | np.ndarray | None = None,
-    weight_mode: str = "vega2",
+    weight_mode: str = "inv_vega2",
     max_iter: int = 1000,
 ) -> ConvexSmile | None:
     """Fit a convex call-price smile; returns None on degenerate input."""
@@ -594,14 +594,23 @@ def convex_smile(
         )
 
     raw_c = np.array([_bs_call_scalar(forward, k, t, v) for k, v in zip(strikes_ok, target_iv)])
-    if weight_mode in ("uniform", "vega", "vega2"):
+    if weight_mode in ("uniform", "vega", "vega2", "inv_vega2"):
         if weight_mode == "uniform":
             weights = np.ones_like(raw_c)
         else:
             st = target_iv * sqrt(t)
             d1 = (np.log(forward / strikes_ok) + 0.5 * st * st) / st
             vega = forward * _npdf_array(d1) * sqrt(t)
-            weights = vega if weight_mode == "vega" else vega * vega
+            if weight_mode == "vega":
+                weights = vega
+            elif weight_mode == "vega2":
+                weights = vega * vega
+            else:
+                # Call-price residuals scale with vega * dsigma, so dividing by
+                # vega^2 approximates a uniform IV-error objective; floor vega
+                # at 5% of its peak to keep deep wings from dominating.
+                capped = np.maximum(vega, 0.05 * float(np.max(vega)))
+                weights = 1.0 / (capped * capped)
     else:
         raise ValueError(f"unknown weight_mode {weight_mode!r}")
     weights = np.maximum(weights, 1e-12 * max(float(np.max(weights)), 1e-12))

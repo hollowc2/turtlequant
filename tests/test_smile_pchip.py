@@ -150,6 +150,30 @@ def test_wing_extrapolation_is_linear_and_lee_clamped():
     assert steep.w_at(-10.0) > 0.0
 
 
+def test_two_point_smile_clamps_derivatives_and_is_c1_at_wings():
+    k = np.array([-0.2, 0.2])
+    # Slope -2.5 violates the Lee bound on the left wing; the right wing must
+    # stay non-negative. Both endpoint Hermite derivatives must match the wings.
+    w = np.array([1.2, 0.2])
+    smile = PchipSmile.from_kw(k, w, t=T, forward=FORWARD)
+    assert smile is not None
+    assert smile.dw[0] == pytest.approx(-LEE_WING_BOUND)
+    assert smile.dw[-1] == pytest.approx(0.0)
+    assert smile.left_wing == smile.dw[0]
+    assert smile.right_wing == smile.dw[-1]
+    assert smile.w1_at(k[0]) == pytest.approx(smile.left_wing, abs=1e-12)
+    assert smile.w1_at(k[-1]) == pytest.approx(smile.right_wing, abs=1e-12)
+
+    # Upward-sloping two-point data clamps the left derivative to zero and the
+    # right derivative to the Lee bound, again matching the linear wings.
+    rising = PchipSmile.from_kw(k, np.array([0.2, 1.2]), t=T, forward=FORWARD)
+    assert rising is not None
+    assert rising.dw[0] == pytest.approx(0.0)
+    assert rising.dw[-1] == pytest.approx(LEE_WING_BOUND)
+    assert rising.w1_at(k[0]) == pytest.approx(rising.left_wing, abs=1e-12)
+    assert rising.w1_at(k[-1]) == pytest.approx(rising.right_wing, abs=1e-12)
+
+
 def test_invalid_inputs_return_none_and_length_mismatch_raises():
     assert pchip_smile([], [], FORWARD, T) is None
     assert pchip_smile([FORWARD, FORWARD * 1.1], [float("nan")] * 2, FORWARD, T) is None

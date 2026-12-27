@@ -268,8 +268,11 @@ def pchip_model(lin: list[tuple[float, float]], forward: float, t: float) -> Mod
     return Model(smile.iv, smile.dsigma_dk, smile.density_g)
 
 
-def convex_model(lin: list[tuple[float, float]], forward: float, t: float) -> Model | None:
-    smile = convex_smile([k for k, _ in lin], [iv for _, iv in lin], forward, t)
+def convex_model(
+    lin: list[tuple[float, float]], forward: float, t: float, weight_mode: str | None = None
+) -> Model | None:
+    kwargs = {} if weight_mode is None else {"weight_mode": weight_mode}
+    smile = convex_smile([k for k, _ in lin], [iv for _, iv in lin], forward, t, **kwargs)
     if smile is None:
         return None
     return Model(smile.iv, smile.dsigma_dk, smile.density_g, smile.digital)
@@ -291,6 +294,7 @@ def models_for(
     lo: float = 0.0,
     hi: float = math.inf,
     drop: float | None = None,
+    convex_weight_mode: str | None = None,
 ) -> dict[str, Model | None]:
     def kept(strike: float) -> bool:
         return lo <= strike <= hi and strike != drop
@@ -303,7 +307,7 @@ def models_for(
         elif name == "pchip":
             out[name] = pchip_model(lin, data.forward, data.t)
         elif name == "convex":
-            out[name] = convex_model(lin, data.forward, data.t)
+            out[name] = convex_model(lin, data.forward, data.t, convex_weight_mode)
         elif name == "svi":
             out[name] = svi_model([q for q in data.points if kept(q.strike)], data.forward, data.t, svi_mod)
         else:  # pragma: no cover - models tuple is controlled by the CLI
@@ -339,7 +343,12 @@ def average_digital(model: Model, data: SliceData, k1: float, k2: float) -> floa
     return float(np.sum(coef * ys) / (3 * SIMPSON_INTERVALS))
 
 
-def evaluate_slice(data: SliceData, models: tuple[str, ...], svi_mod) -> dict:
+def evaluate_slice(
+    data: SliceData,
+    models: tuple[str, ...],
+    svi_mod,
+    convex_weight_mode: str | None = None,
+) -> dict:
     n = len(data.ref_strike)
     out: dict = {
         "label": data.label,
@@ -355,7 +364,7 @@ def evaluate_slice(data: SliceData, models: tuple[str, ...], svi_mod) -> dict:
         ),
     }
     everything = np.ones(n, dtype=bool)
-    full = models_for(data, models, svi_mod)
+    full = models_for(data, models, svi_mod, convex_weight_mode=convex_weight_mode)
     for m in models:
         out[f"{m}_ok"] = full[m] is not None
     mid, mark = data.ref_mid_iv, data.ref_mark_iv
@@ -372,7 +381,9 @@ def evaluate_slice(data: SliceData, models: tuple[str, ...], svi_mod) -> dict:
     for i in range(1, n - 1):
         keep = everything.copy()
         keep[i] = False
-        held = models_for(data, models, svi_mod, drop=float(data.ref_strike[i]))
+        held = models_for(
+            data, models, svi_mod, drop=float(data.ref_strike[i]), convex_weight_mode=convex_weight_mode
+        )
         for m in models:
             if held[m] is None:
                 loo[f"fail_{m}"].append(i)
@@ -388,7 +399,12 @@ def evaluate_slice(data: SliceData, models: tuple[str, ...], svi_mod) -> dict:
         keep = everything.copy()
         keep[[0, 1, n - 2, n - 1]] = False
         held = models_for(
-            data, models, svi_mod, lo=float(data.ref_strike[2]), hi=float(data.ref_strike[n - 3])
+            data,
+            models,
+            svi_mod,
+            lo=float(data.ref_strike[2]),
+            hi=float(data.ref_strike[n - 3]),
+            convex_weight_mode=convex_weight_mode,
         )
         for m in models:
             if held[m] is None:
@@ -550,11 +566,14 @@ def _models_for_svi(svi_mod) -> tuple[str, ...]:
     return BASE_MODELS + (("svi",) if svi_mod is not None else ())
 
 
-def _evaluate_path(payload: tuple[str, str | None]) -> list[dict]:
-    path_str, svi_path = payload
+def _evaluate_path(payload: tuple[str, str | None, str | None]) -> list[dict]:
+    path_str, svi_path, convex_weight_mode = payload
     svi_mod = load_svi_module(svi_path)
     models = _models_for_svi(svi_mod)
-    return [evaluate_slice(data, models, svi_mod) for data in slices_of(load_snapshot(Path(path_str)))]
+    return [
+        evaluate_slice(data, models, svi_mod, convex_weight_mode)
+        for data in slices_of(load_snapshot(Path(path_str)))
+    ]
 
 
 def _fmt(v: object, digits: int = 2) -> str:
@@ -599,6 +618,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--spacing-mins", type=float, default=0.0, help="use snapshots at least this far apart")
     parser.add_argument("--limit", type=int, default=0, help="evaluate at most this many snapshots")
     parser.add_argument("--svi-module", type=Path, help="standalone svi.py to include SVI in the comparison")
+    parser.add_argument("--convex-weight-mode", help="weights for convex_smile (uniform, vega, vega2, inv_vega2)")
     parser.add_argument("--workers", type=int, default=1)
     parser.add_argument("--out", type=Path)
     args = parser.parse_args(argv)
@@ -613,7 +633,7 @@ def main(argv: list[str] | None = None) -> int:
     svi_path = str(args.svi_module) if args.svi_module else None
     svi_mod = load_svi_module(svi_path)
     models = _models_for_svi(svi_mod)
-    payloads = [(str(p), svi_path) for p in paths]
+    payloads = [(str(p), svi_path, args.convex_weight_mode) for p in paths]
     if args.workers > 1 and len(payloads) > 1:
         with ProcessPoolExecutor(max_workers=min(args.workers, os.cpu_count() or 1)) as pool:
             per_snapshot = list(pool.map(_evaluate_path, payloads))
