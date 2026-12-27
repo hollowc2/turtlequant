@@ -126,9 +126,6 @@ services:
       SIDES: "yes,no"
       # Hold to resolution unless the bid, net of fee, beats the model.
       EXIT_RULE: "ev"
-      # Research capture runs in its own independent service
-      # (docker-compose.research.yml), not in the trading bot.
-      RESEARCH_CAPTURE: "false"
       # Marks grew to ~65 MB/day with the wider universe, so the default 4
       # backups kept only ~5 days: too short for any 7-90 day market entered
       # under MIN_ENTRY_HOURS to resolve inside the window evaluate_models.py
@@ -168,10 +165,6 @@ services:
       - /opt/turtlequant/state/live-state:/opt/turtlequant/state:ro
       - ./src:/app/src:ro
       - ./scripts:/app/scripts:ro
-      # Historical shadow state, read-only, to pair each live fill with shadow's
-      # fill on the same market (the dashboard's Live vs Shadow row). It holds
-      # no secrets, and the exporter never writes either state dir.
-      - /opt/turtlequant/state:/opt/turtlequant/shadow-state:ro
       # Independent research collector status, read-only, for health and
       # freshness metrics; the collector owns the only writable mount.
       - /opt/turtlequant/state/research:/opt/turtlequant/research:ro
@@ -183,7 +176,6 @@ services:
       STRATEGY: "turtlequant-live"
       EXPORTER_PORT: "8004"
       STATE_DIR: "/opt/turtlequant/state"
-      PAIR_STATE_DIR: "/opt/turtlequant/shadow-state"
       RESEARCH_DIR: "/opt/turtlequant/research"
     healthcheck:
       # /metrics answers 200. Prometheus already scrapes every 15s, so check
