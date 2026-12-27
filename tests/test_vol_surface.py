@@ -196,3 +196,35 @@ def test_raw_smile_keeps_the_rows_the_surface_was_built_from(monkeypatch):
     assert raw["currency"] == "BTC" and raw["stale"] is False
     assert raw["source"].endswith("/get_book_summary_by_currency")
     assert abs(datetime.fromisoformat(raw["fetched_at"]).timestamp() - surface._last_deribit_fetch) < 1e-3
+
+
+def test_forward_shifts_carry_curve_coherently_when_live_spot_moves(monkeypatch):
+    monkeypatch.delenv("DERIBIT_CLIENT_ID", raising=False)
+    expiry_dt = datetime.now(UTC) + timedelta(days=30)
+    expiry_str = expiry_dt.strftime("%d%b%y").upper()
+    rows = [
+        {
+            "instrument_name": f"BTC-{expiry_str}-50000-C",
+            "mark_iv": 58.0,
+            "underlying_price": 50_500.0,
+            "estimated_delivery_price": 50_000.0,
+        },
+    ]
+    surface = VolSurface(asset="btc", _session=_BookSummarySession(rows))
+    surface.get_iv(50_000.0, 50_000.0, expiry_dt)
+
+    # Spot jumps +5% between Deribit refreshes: carry (+1%) must stay positive
+    # rather than turning negative against the stale 50,500 futures print.
+    moved_spot = 52_500.0
+    shifted = surface.forward(moved_spot, expiry_dt)
+    assert shifted == pytest.approx(moved_spot * (50_500.0 / 50_000.0), rel=1e-3)
+    assert shifted > moved_spot
+
+
+def test_forward_falls_back_to_fetch_spot_when_index_price_absent(monkeypatch):
+    monkeypatch.delenv("DERIBIT_CLIENT_ID", raising=False)
+    expiry_dt = datetime.now(UTC) + timedelta(days=30)
+    surface = VolSurface(asset="btc", _session=_BookSummarySession(_book_rows()))
+    surface.get_iv(50_000.0, 50_000.0, expiry_dt)
+
+    assert surface.forward(51_000.0, expiry_dt) == pytest.approx(51_000.0 * (50_500.0 / 50_000.0), rel=1e-3)

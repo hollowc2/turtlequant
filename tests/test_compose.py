@@ -124,6 +124,12 @@ def test_live_bot_signs_as_a_deposit_wallet_with_a_funder_from_the_env():
     assert 'POLYMARKET_FUNDER: "${POLYMARKET_FUNDER:-}"' in env
 
 
+def test_live_bot_enforces_stale_iv_age_limit():
+    env = _live_service("turtlequant-bot-live")
+    match = re.search(r'^      MAX_IV_AGE_SECS: "(\d+)"$', env, re.M)
+    assert match and int(match.group(1)) > 0
+
+
 def _research() -> str:
     return (ROOT / "docker-compose.research.yml").read_text()
 
