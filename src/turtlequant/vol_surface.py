@@ -83,6 +83,9 @@ class VolSurface:
     _last_deribit_attempt: float = field(default=0.0, repr=False)
     _last_warning_at: dict[str, float] = field(default_factory=dict, repr=False)
     _forwards: dict[float, float] = field(default_factory=dict, repr=False)  # expiry ts -> futures price
+    # Spot/index reference at the time _forwards was fetched, so forward()
+    # shifts the carry curve coherently when live spot moves between refreshes.
+    _fetch_spot: float = field(default=0.0, init=False, repr=False)
     # Smile buckets built from _iv_points, reused until a refresh replaces
     # that list (or, for the spot-relative lookup, spot changes). Rebuilding
     # them from every point on every lookup was most of a scan's CPU.
@@ -159,7 +162,10 @@ class VolSurface:
     def forward(self, spot: float, expiry: datetime) -> float | None:
         """Forward for ``expiry``: log-linear in T through spot and the Deribit futures curve."""
         now = time.time()
-        curve = sorted(((ts - now) / (365 * 86400), f) for ts, f in self._forwards.items() if ts > now and f > 0)
+        scale = spot / self._fetch_spot if self._fetch_spot > 0 else 1.0
+        curve = sorted(
+            ((ts - now) / (365 * 86400), f * scale) for ts, f in self._forwards.items() if ts > now and f > 0
+        )
         if spot <= 0 or not curve:
             return None
         t = max((expiry.timestamp() - now) / (365 * 86400), 0.0)
@@ -254,7 +260,12 @@ class VolSurface:
             data = resp.json().get("result", [])
             points: list[IVPoint] = []
             forwards: dict[float, float] = {}
+            index_price = 0.0
             for item in data:
+                if index_price <= 0:
+                    edp = _safe_float(item.get("estimated_delivery_price"))
+                    if edp and edp > 0:
+                        index_price = edp
                 iv = (
                     _safe_float(item.get("mark_iv"))
                     or _safe_float(item.get("bid_iv"))
@@ -284,6 +295,7 @@ class VolSurface:
             if points:
                 self._iv_points = points
                 self._forwards = forwards
+                self._fetch_spot = index_price if index_price > 0 else (spot if spot > 0 else 0.0)
                 self._raw_rows = data
                 self._last_deribit_fetch = time.time()
                 logger.info(
@@ -372,8 +384,13 @@ class VolSurface:
         try:
             end_ms = int(datetime.now(UTC).timestamp() * 1000)
             start_ms = end_ms - _REALIZED_LOOKBACK_DAYS * 86_400_000
-            df = fetch_klines(symbol, "1d", start_ms, end_ms)
-            closes = df["close"].astype(float).values if not df.empty else []
+            table = fetch_klines(symbol, "1d", start_ms, end_ms)
+            closes = (
+                np.asarray([float(c) for c in table["close"]], dtype=float)
+                if not table.empty
+                else np.asarray([], dtype=float)
+            )
+            closes = closes[np.isfinite(closes) & (closes > 0)]
             if len(closes) < 5:
                 return _WIDE_FALLBACK_VOL, "wide_fallback"
             log_returns = np.log(closes[1:] / closes[:-1])

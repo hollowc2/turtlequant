@@ -1,13 +1,14 @@
 from __future__ import annotations
 
+import math
 import os
 import threading
 import time
+from collections.abc import Iterable, Iterator
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import UTC, datetime
-from typing import Iterable
+from typing import Any
 
-import pandas as pd
 import requests
 
 from turtlequant.http import REQUEST_TIMEOUT, retrying_session
@@ -21,6 +22,7 @@ from turtlequant.http import REQUEST_TIMEOUT, retrying_session
 DATA_SOURCE: str = os.getenv("DATA_SOURCE", "auto").lower()
 
 BASE_URL = "https://api.binance.com/api/v3/klines"
+BINANCE_TICKER_URL = "https://api.binance.com/api/v3/ticker/price"
 
 # Binance spot symbols for the assets TurtleQuant prices (single source).
 ASSET_TO_SYMBOL: dict[str, str] = {
@@ -44,8 +46,11 @@ BYBIT_INTERVAL_MAP = {
 }
 BYBIT_MAX_LIMIT = 1000
 
-# OKX — EU-accessible, full history back to 2022, 300 candles/request
+# OKX — EU-accessible, full history back to 2022, 300 candles/request.
+# history-candles omits the in-progress candle, so live reads use candles/ticker.
 OKX_BASE_URL = "https://www.okx.com/api/v5/market/history-candles"
+OKX_CANDLES_URL = "https://www.okx.com/api/v5/market/candles"
+OKX_TICKER_URL = "https://www.okx.com/api/v5/market/ticker"
 OKX_INTERVAL_MAP = {
     "1m": "1m",
     "5m": "5m",
@@ -92,6 +97,241 @@ _INTERVAL_SECONDS: dict[str, int] = {
 MAX_LIMIT = 1000
 _THREAD_LOCAL = threading.local()
 
+_KLINE_COLUMNS = (
+    "open_time",
+    "open",
+    "high",
+    "low",
+    "close",
+    "volume",
+    "close_time",
+    "quote_asset_volume",
+    "number_of_trades",
+    "taker_buy_base_asset_volume",
+    "taker_buy_quote_asset_volume",
+    "ignore",
+)
+
+
+class KlineTable:
+    """Column-oriented OHLCV table with the small DataFrame-like API callers need.
+
+    ``len(table)`` is the number of rows (not columns), ``key in table`` checks
+    column names, and ``table[key]`` returns the column's list. This keeps the
+    data path free of pandas while preserving the shape existing callers read.
+    """
+
+    def __init__(self, columns: dict[str, list[Any]]) -> None:
+        lengths = {len(values) for values in columns.values()}
+        if len(lengths) > 1:
+            raise ValueError("KlineTable columns must have equal lengths")
+        self._columns = columns
+        self._length = next(iter(lengths), 0)
+
+    @property
+    def empty(self) -> bool:
+        return self._length == 0
+
+    def __len__(self) -> int:
+        return self._length
+
+    def __iter__(self) -> Iterator[str]:
+        return iter(self._columns)
+
+    def __contains__(self, key: object) -> bool:
+        return key in self._columns
+
+    def __getitem__(self, key: str) -> list[Any]:
+        return self._columns[key]
+
+    def keys(self):
+        return self._columns.keys()
+
+    def values(self):
+        return self._columns.values()
+
+    def items(self):
+        return self._columns.items()
+
+    def get(self, key: str, default: Any = None) -> Any:
+        return self._columns.get(key, default)
+
+    @property
+    def columns(self) -> list[str]:
+        return list(self._columns)
+
+
+def _empty_kline_table() -> KlineTable:
+    return KlineTable({name: [] for name in _KLINE_COLUMNS})
+
+
+def _cell(row: list[Any], index: int) -> Any:
+    return row[index] if index < len(row) else None
+
+
+def _parse_float(value: object) -> float:
+    try:
+        return float(value)  # type: ignore[arg-type]
+    except (TypeError, ValueError):
+        return math.nan
+
+
+def _parse_int(value: object) -> int | None:
+    try:
+        parsed = float(value)  # type: ignore[arg-type]
+    except (TypeError, ValueError):
+        return None
+    return int(parsed) if math.isfinite(parsed) else None
+
+
+def _parse_datetime_ms(value: object) -> datetime | None:
+    try:
+        ms = float(value)  # type: ignore[arg-type]
+    except (TypeError, ValueError):
+        return None
+    if not math.isfinite(ms):
+        return None
+    return datetime.fromtimestamp(ms / 1000.0, tz=UTC)
+
+
+def _table_from_records(records: list[tuple[Any, ...]]) -> KlineTable:
+    """Build a KlineTable from normalized row tuples in ``_KLINE_COLUMNS`` order."""
+    columns: dict[str, list[Any]] = {name: [] for name in _KLINE_COLUMNS}
+    for record in records:
+        for name, value in zip(_KLINE_COLUMNS, record):
+            columns[name].append(value)
+    return KlineTable(columns)
+
+
+def _binance_rows_to_table(rows: list[list[Any]]) -> KlineTable:
+    by_time: dict[int, list[Any]] = {}
+    for row in rows:
+        try:
+            ts = int(float(row[0]))
+        except (TypeError, ValueError, IndexError):
+            continue
+        by_time[ts] = row
+    if not by_time:
+        return _empty_kline_table()
+    records = []
+    for ts in sorted(by_time):
+        row = by_time[ts]
+        records.append(
+            (
+                _parse_datetime_ms(ts),
+                _parse_float(_cell(row, 1)),
+                _parse_float(_cell(row, 2)),
+                _parse_float(_cell(row, 3)),
+                _parse_float(_cell(row, 4)),
+                _parse_float(_cell(row, 5)),
+                _parse_datetime_ms(_cell(row, 6)),
+                _parse_float(_cell(row, 7)),
+                _parse_int(_cell(row, 8)),
+                _parse_float(_cell(row, 9)),
+                _parse_float(_cell(row, 10)),
+                _parse_float(_cell(row, 11)),
+            )
+        )
+    return _table_from_records(records)
+
+
+def _bybit_rows_to_table(rows: list[list[Any]]) -> KlineTable:
+    by_time: dict[int, list[Any]] = {}
+    for row in rows:
+        try:
+            ts = int(float(row[0]))
+        except (TypeError, ValueError, IndexError):
+            continue
+        by_time[ts] = row
+    if not by_time:
+        return _empty_kline_table()
+    records = []
+    for ts in sorted(by_time):
+        row = by_time[ts]
+        records.append(
+            (
+                _parse_datetime_ms(ts),
+                _parse_float(_cell(row, 1)),
+                _parse_float(_cell(row, 2)),
+                _parse_float(_cell(row, 3)),
+                _parse_float(_cell(row, 4)),
+                _parse_float(_cell(row, 5)),
+                None,
+                _parse_float(_cell(row, 6)),
+                None,
+                math.nan,
+                math.nan,
+                math.nan,
+            )
+        )
+    return _table_from_records(records)
+
+
+def _okx_rows_to_table(rows: list[list[Any]], start_ms: int, end_ms: int) -> KlineTable:
+    by_time: dict[int, list[Any]] = {}
+    for row in rows:
+        try:
+            ts = int(float(row[0]))
+        except (TypeError, ValueError, IndexError):
+            continue
+        if start_ms <= ts <= end_ms:
+            by_time[ts] = row
+    if not by_time:
+        return _empty_kline_table()
+    records = []
+    for ts in sorted(by_time):
+        row = by_time[ts]
+        records.append(
+            (
+                _parse_datetime_ms(ts),
+                _parse_float(_cell(row, 1)),
+                _parse_float(_cell(row, 2)),
+                _parse_float(_cell(row, 3)),
+                _parse_float(_cell(row, 4)),
+                _parse_float(_cell(row, 5)),
+                None,
+                _parse_float(_cell(row, 7)),
+                None,
+                math.nan,
+                math.nan,
+                math.nan,
+            )
+        )
+    return _table_from_records(records)
+
+
+def _gateio_rows_to_table(rows: list[list[Any]], start_ms: int, end_ms: int) -> KlineTable:
+    by_time: dict[int, list[Any]] = {}
+    for row in rows:
+        try:
+            ts = int(float(row[0])) * 1000
+        except (TypeError, ValueError, IndexError):
+            continue
+        if start_ms <= ts <= end_ms:
+            by_time[ts] = row
+    if not by_time:
+        return _empty_kline_table()
+    records = []
+    for ts in sorted(by_time):
+        row = by_time[ts]
+        records.append(
+            (
+                _parse_datetime_ms(ts),
+                _parse_float(_cell(row, 5)),
+                _parse_float(_cell(row, 3)),
+                _parse_float(_cell(row, 4)),
+                _parse_float(_cell(row, 2)),
+                _parse_float(_cell(row, 6)),
+                None,
+                _parse_float(_cell(row, 1)),
+                None,
+                math.nan,
+                math.nan,
+                math.nan,
+            )
+        )
+    return _table_from_records(records)
+
 
 def _get(url: str, **kwargs: object) -> requests.Response:
     """Use one retrying session per worker; requests sessions are not thread-safe."""
@@ -101,7 +341,7 @@ def _get(url: str, **kwargs: object) -> requests.Response:
     return session.get(url, timeout=REQUEST_TIMEOUT, **kwargs)
 
 
-def _bybit_klines(symbol: str, interval: str, start_ms: int, end_ms: int) -> pd.DataFrame:
+def _bybit_klines(symbol: str, interval: str, start_ms: int, end_ms: int) -> KlineTable:
     """Fetch OHLCV from Bybit spot API, returning the same schema as fetch_klines.
 
     Bybit row format (descending): [startTime_ms, open, high, low, close, volume, turnover]
@@ -143,39 +383,7 @@ def _bybit_klines(symbol: str, interval: str, start_ms: int, end_ms: int) -> pd.
         cursor_ms = last_ts_ms + interval_secs * 1000
         time.sleep(0.05)
 
-    if not rows:
-        return pd.DataFrame()
-
-    # Columns: [startTime_ms, open, high, low, close, volume, turnover]
-    df = pd.DataFrame(rows, columns=["open_time_ms", "open", "high", "low", "close", "volume", "quote_asset_volume"])
-    df = df.drop_duplicates(subset=["open_time_ms"]).sort_values("open_time_ms").reset_index(drop=True)
-
-    for col in ["open", "high", "low", "close", "volume", "quote_asset_volume"]:
-        df[col] = pd.to_numeric(df[col], errors="coerce")
-
-    df["open_time"] = pd.to_datetime(pd.to_numeric(df["open_time_ms"]), unit="ms", utc=True)
-    df["close_time"] = pd.NaT
-    df["number_of_trades"] = pd.array([pd.NA] * len(df), dtype="Int64")
-    df["taker_buy_base_asset_volume"] = float("nan")
-    df["taker_buy_quote_asset_volume"] = float("nan")
-    df["ignore"] = float("nan")
-
-    return df[
-        [
-            "open_time",
-            "open",
-            "high",
-            "low",
-            "close",
-            "volume",
-            "close_time",
-            "quote_asset_volume",
-            "number_of_trades",
-            "taker_buy_base_asset_volume",
-            "taker_buy_quote_asset_volume",
-            "ignore",
-        ]
-    ]
+    return _bybit_rows_to_table(rows)
 
 
 def _okx_symbol(symbol: str) -> str:
@@ -187,11 +395,13 @@ def _okx_symbol(symbol: str) -> str:
     raise ValueError(f"Cannot convert symbol to OKX format: {symbol!r}")
 
 
-def _okx_klines(symbol: str, interval: str, start_ms: int, end_ms: int) -> pd.DataFrame:
-    """Fetch OHLCV from OKX history-candles API, returning the same schema as fetch_klines.
+def _okx_klines(symbol: str, interval: str, start_ms: int, end_ms: int) -> KlineTable:
+    """Fetch OHLCV from OKX, returning the same schema as fetch_klines.
 
     OKX row format (descending): [ts_ms, open, high, low, close, vol, volCcy, volCcyQuote, confirm]
-    Pagination: pass after=<ts_ms> to get candles with ts < after.
+    Pagination: pass after=<ts_ms> to get candles with ts < after. The live
+    candles endpoint is used for the latest page (history-candles omits the
+    in-progress candle); older pages continue on history-candles.
     """
     okx_interval = OKX_INTERVAL_MAP.get(interval)
     if okx_interval is None:
@@ -201,6 +411,9 @@ def _okx_klines(symbol: str, interval: str, start_ms: int, end_ms: int) -> pd.Da
     rows: list[list] = []
     # Walk backwards from end_ms, stopping when we pass start_ms.
     after_ms = end_ms
+    interval_secs = _INTERVAL_SECONDS.get(interval, 300)
+    now_ms = int(time.time() * 1000)
+    url = OKX_CANDLES_URL if end_ms >= now_ms - interval_secs * 1000 else OKX_BASE_URL
 
     while True:
         params = {
@@ -209,7 +422,7 @@ def _okx_klines(symbol: str, interval: str, start_ms: int, end_ms: int) -> pd.Da
             "after": str(after_ms),
             "limit": str(OKX_MAX_LIMIT),
         }
-        resp = _get(OKX_BASE_URL, params=params)
+        resp = _get(url, params=params)
         resp.raise_for_status()
         payload = resp.json()
         if payload.get("code") != "0":
@@ -221,59 +434,15 @@ def _okx_klines(symbol: str, interval: str, start_ms: int, end_ms: int) -> pd.Da
 
         rows.extend(page)
         oldest_ts = int(page[-1][0])
-        if oldest_ts <= start_ms:
+        if oldest_ts <= start_ms or oldest_ts >= after_ms:
             break
         after_ms = oldest_ts
+        # The live endpoint returns the current candle; deeper pages are closed
+        # history and belong on history-candles.
+        url = OKX_BASE_URL
         time.sleep(0.05)
 
-    if not rows:
-        return pd.DataFrame()
-
-    # Filter to requested range and sort ascending
-    df = pd.DataFrame(
-        rows,
-        columns=[
-            "open_time_ms",
-            "open",
-            "high",
-            "low",
-            "close",
-            "volume",
-            "vol_ccy",
-            "quote_asset_volume",
-            "confirm",
-        ],
-    )
-    df["open_time_ms"] = pd.to_numeric(df["open_time_ms"])
-    df = df[df["open_time_ms"] >= start_ms]
-    df = df.drop_duplicates(subset=["open_time_ms"]).sort_values("open_time_ms").reset_index(drop=True)
-
-    for col in ["open", "high", "low", "close", "volume", "quote_asset_volume"]:
-        df[col] = pd.to_numeric(df[col], errors="coerce")
-
-    df["open_time"] = pd.to_datetime(df["open_time_ms"], unit="ms", utc=True)
-    df["close_time"] = pd.NaT
-    df["number_of_trades"] = pd.array([pd.NA] * len(df), dtype="Int64")
-    df["taker_buy_base_asset_volume"] = float("nan")
-    df["taker_buy_quote_asset_volume"] = float("nan")
-    df["ignore"] = float("nan")
-
-    return df[
-        [
-            "open_time",
-            "open",
-            "high",
-            "low",
-            "close",
-            "volume",
-            "close_time",
-            "quote_asset_volume",
-            "number_of_trades",
-            "taker_buy_base_asset_volume",
-            "taker_buy_quote_asset_volume",
-            "ignore",
-        ]
-    ]
+    return _okx_rows_to_table(rows, start_ms, end_ms)
 
 
 def _gateio_symbol(symbol: str) -> str:
@@ -285,7 +454,7 @@ def _gateio_symbol(symbol: str) -> str:
     raise ValueError(f"Cannot convert symbol to Gate.io format: {symbol!r}")
 
 
-def _gateio_klines(symbol: str, interval: str, start_ms: int, end_ms: int) -> pd.DataFrame:
+def _gateio_klines(symbol: str, interval: str, start_ms: int, end_ms: int) -> KlineTable:
     """Fetch OHLCV from Gate.io spot API, returning the same schema as fetch_klines.
 
     Gate.io row format (ascending): [timestamp_sec, quote_vol, close, high, low, open, base_vol, is_closed]
@@ -334,56 +503,10 @@ def _gateio_klines(symbol: str, interval: str, start_ms: int, end_ms: int) -> pd
         cursor_sec = last_ts + 1
         time.sleep(0.1)
 
-    if not rows:
-        return pd.DataFrame()
-
-    # Parse: [ts_sec, quote_vol, close, high, low, open, base_vol, is_closed]
-    df = pd.DataFrame(
-        rows,
-        columns=[
-            "open_time_sec",
-            "quote_asset_volume",
-            "close",
-            "high",
-            "low",
-            "open",
-            "volume",
-            "is_closed",
-        ],
-    )
-    df = df.drop_duplicates(subset=["open_time_sec"]).sort_values("open_time_sec").reset_index(drop=True)
-
-    for col in ["open", "high", "low", "close", "volume", "quote_asset_volume"]:
-        df[col] = pd.to_numeric(df[col], errors="coerce")
-
-    df["open_time"] = pd.to_datetime(pd.to_numeric(df["open_time_sec"]) * 1000, unit="ms", utc=True)
-
-    # Fill columns not provided by Gate.io so the schema matches Binance output
-    df["close_time"] = pd.NaT
-    df["number_of_trades"] = pd.array([pd.NA] * len(df), dtype="Int64")
-    df["taker_buy_base_asset_volume"] = float("nan")
-    df["taker_buy_quote_asset_volume"] = float("nan")
-    df["ignore"] = float("nan")
-
-    return df[
-        [
-            "open_time",
-            "open",
-            "high",
-            "low",
-            "close",
-            "volume",
-            "close_time",
-            "quote_asset_volume",
-            "number_of_trades",
-            "taker_buy_base_asset_volume",
-            "taker_buy_quote_asset_volume",
-            "ignore",
-        ]
-    ]
+    return _gateio_rows_to_table(rows, start_ms, end_ms)
 
 
-def fetch_klines(symbol: str, interval: str, start_ms: int, end_ms: int) -> pd.DataFrame:
+def fetch_klines(symbol: str, interval: str, start_ms: int, end_ms: int) -> KlineTable:
     if DATA_SOURCE == "bybit":
         return _bybit_klines(symbol, interval, start_ms, end_ms)
     if DATA_SOURCE == "okx":
@@ -428,45 +551,61 @@ def fetch_klines(symbol: str, interval: str, start_ms: int, end_ms: int) -> pd.D
         cursor = last_open_time + 1
         time.sleep(0.1)
 
-    df = pd.DataFrame(
-        rows,
-        columns=[
-            "open_time",
-            "open",
-            "high",
-            "low",
-            "close",
-            "volume",
-            "close_time",
-            "quote_asset_volume",
-            "number_of_trades",
-            "taker_buy_base_asset_volume",
-            "taker_buy_quote_asset_volume",
-            "ignore",
-        ],
-    )
-    if df.empty:
-        return df
+    return _binance_rows_to_table(rows)
 
-    df = df.drop_duplicates(subset=["open_time"]).sort_values("open_time").reset_index(drop=True)
-    num_cols = [
-        "open",
-        "high",
-        "low",
-        "close",
-        "volume",
-        "quote_asset_volume",
-        "taker_buy_base_asset_volume",
-        "taker_buy_quote_asset_volume",
-    ]
-    for col in num_cols:
-        df[col] = pd.to_numeric(df[col], errors="coerce")
 
-    trades_numeric = pd.to_numeric(df["number_of_trades"], errors="coerce")
-    df["number_of_trades"] = pd.Series(trades_numeric, index=df.index).astype("Int64")
-    df["open_time"] = pd.to_datetime(df["open_time"], unit="ms", utc=True)
-    df["close_time"] = pd.to_datetime(df["close_time"], unit="ms", utc=True)
-    return df
+_DEFAULT_FETCH_KLINES = fetch_klines
+
+
+def _binance_ticker_price(symbol: str) -> float:
+    resp = _get(BINANCE_TICKER_URL, params={"symbol": symbol})
+    resp.raise_for_status()
+    payload = resp.json()
+    price = float(payload["price"])
+    if not math.isfinite(price) or price <= 0:
+        raise ValueError(f"Invalid Binance ticker price for {symbol}: {payload!r}")
+    return price
+
+
+def _okx_ticker_price(symbol: str) -> float:
+    resp = _get(OKX_TICKER_URL, params={"instId": _okx_symbol(symbol)})
+    resp.raise_for_status()
+    payload = resp.json()
+    if payload.get("code") != "0":
+        raise RuntimeError(f"OKX error: {payload.get('msg')}")
+    data = payload.get("data") or []
+    if not data:
+        raise ValueError(f"Empty OKX ticker for {symbol}")
+    price = float(data[0]["last"])
+    if not math.isfinite(price) or price <= 0:
+        raise ValueError(f"Invalid OKX ticker price for {symbol}: {payload!r}")
+    return price
+
+
+def _latest_spot_ticker(symbol: str) -> float | None:
+    """Lightweight spot price from the configured exchange's ticker endpoint."""
+    if DATA_SOURCE == "okx":
+        return _okx_ticker_price(symbol)
+    if DATA_SOURCE in ("auto", "binance"):
+        try:
+            return _binance_ticker_price(symbol)
+        except requests.exceptions.HTTPError as exc:
+            if (
+                DATA_SOURCE == "auto"
+                and exc.response is not None
+                and exc.response.status_code == 451
+            ):
+                return _okx_ticker_price(symbol)
+            raise
+    return None  # bybit/gateio fall back to recent klines
+
+
+def _last_close(frame: Any) -> float | None:
+    closes = frame["close"]
+    if len(closes) == 0:
+        return None
+    value = closes.iloc[-1] if hasattr(closes, "iloc") else closes[-1]
+    return float(value)
 
 
 def fetch_latest_closes(symbols: Iterable[str], interval: str = "5m") -> dict[str, float]:
@@ -477,15 +616,27 @@ def fetch_latest_closes(symbols: Iterable[str], interval: str = "5m") -> dict[st
     seconds = _INTERVAL_SECONDS[interval]
     end_ms = int(datetime.now(UTC).timestamp() * 1000)
     start_ms = end_ms - 2 * seconds * 1000
+    # Preserve tests/research that monkeypatch fetch_klines as the data source.
+    klines_overridden = fetch_klines is not _DEFAULT_FETCH_KLINES
 
     def fetch(symbol: str) -> tuple[str, float | None]:
         try:
+            if not klines_overridden:
+                try:
+                    ticker_price = _latest_spot_ticker(symbol)
+                except (OSError, RuntimeError, ValueError, KeyError, requests.RequestException):
+                    ticker_price = None
+                if ticker_price is not None:
+                    return symbol, ticker_price
             frame = fetch_klines(symbol, interval, start_ms, end_ms)
-            if frame.empty:
+            empty = getattr(frame, "empty", None)
+            if empty is None:
+                empty = len(frame) == 0
+            if empty:
                 return symbol, None
-            value = float(frame["close"].iloc[-1])
-            return symbol, value if value > 0 else None
-        except (OSError, RuntimeError, ValueError, requests.RequestException):
+            value = _last_close(frame)
+            return symbol, value if value is not None and value > 0 else None
+        except (OSError, RuntimeError, ValueError, KeyError, TypeError, requests.RequestException):
             return symbol, None
 
     with ThreadPoolExecutor(max_workers=min(8, len(symbols))) as pool:

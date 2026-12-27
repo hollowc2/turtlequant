@@ -17,6 +17,8 @@ import time
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime
+from decimal import ROUND_FLOOR, Decimal, InvalidOperation
+from math import sqrt
 from pathlib import Path
 from typing import Any
 
@@ -28,6 +30,8 @@ from turtlequant.clob_execution import (
     FillEstimate,
     OrderBook,
     estimate_buy_fill,
+    estimate_sell_fill,
+    order_limit,
 )
 from turtlequant.data.binance import ASSET_TO_SYMBOL, fetch_latest_closes
 from turtlequant.history import append_history
@@ -189,6 +193,27 @@ class EntryPlan:
     estimated_fee: float
 
 
+def reprice_entry_plan(
+    book: OrderBook,
+    fee: FeeSchedule,
+    model_prob: float,
+    size_usd: float,
+    *,
+    limit_price: float | None = None,
+) -> EntryPlan:
+    """Walk ``book`` for ``size_usd`` and recompute fee-inclusive executable price and edge."""
+    effective_limit = None if limit_price is None else order_limit(limit_price, book.tick_size)
+    fill = estimate_buy_fill(book, size_usd, effective_limit)
+    estimated_fee = fee.fee(fill.filled_shares, fill.avg_price) if fill.filled_shares > 0 else 0.0
+    executable_price = (
+        (fill.filled_usd + estimated_fee) / fill.filled_shares
+        if fill.filled_shares > 0
+        else 0.0
+    )
+    edge = model_prob - executable_price if executable_price > 0 else 0.0
+    return EntryPlan(size_usd, executable_price, edge, fill, estimated_fee)
+
+
 def plan_entry(
     book: OrderBook,
     fee: FeeSchedule,
@@ -196,28 +221,71 @@ def plan_entry(
     mid_edge: float,
     positions: PositionManager,
     sizing_prob: float | None = None,
+    *,
+    max_size_usd: float | None = None,
 ) -> EntryPlan:
-    """Size a YES entry: Kelly on the mid edge to find the fill, then on the fee-inclusive edge.
+    """Size an entry: Kelly on the mid edge to find the fill, then on the fee-inclusive edge.
 
     ``sizing_prob`` (default: ``model_prob``) is the probability Kelly sizes
     with; the reported edge, which gates the entry, always uses the model.
     """
-    preliminary = estimate_buy_fill(book, positions.kelly_size(mid_edge, model_prob, book.best_ask))
-    estimated_fee = fee.fee(preliminary.filled_shares, preliminary.avg_price)
-    executable_price = (
-        (preliminary.filled_usd + estimated_fee) / preliminary.filled_shares
-        if preliminary.filled_shares > 0
-        else 0.0
-    )
-    edge = model_prob - executable_price
+    prelim_size = positions.kelly_size(mid_edge, model_prob, book.best_ask)
+    if max_size_usd is not None and max_size_usd > 0:
+        prelim_size = min(prelim_size, max_size_usd)
+    preliminary = reprice_entry_plan(book, fee, model_prob, prelim_size)
     p = model_prob if sizing_prob is None else sizing_prob
-    size_usd = positions.kelly_size(p - executable_price, p, executable_price)
-    return EntryPlan(size_usd, executable_price, edge, estimate_buy_fill(book, size_usd), estimated_fee)
+    size_usd = positions.kelly_size(p - preliminary.executable_price, p, preliminary.executable_price)
+    if max_size_usd is not None and max_size_usd > 0:
+        size_usd = min(size_usd, max_size_usd)
+    return reprice_entry_plan(book, fee, model_prob, size_usd)
+
+
+def candidate_rank_score(mid_edge: float, hours_to_resolution: float) -> float:
+    """Holding-time-adjusted edge so stronger, faster-turning opportunities get cap headroom first."""
+    return mid_edge / sqrt(max(hours_to_resolution / 24.0, 1.0))
 
 
 def entry_limit_price(model_prob: float, entry_threshold: float) -> float:
     """Worst price a buy may fill at: the model price less the entry threshold."""
     return min(0.99, model_prob - entry_threshold)
+
+
+def ev_exit_min_price(
+    model_prob: float, margin: float, fee: FeeSchedule, *, tick_size: str = ""
+) -> float | None:
+    """Lowest bid ``p`` where ``p - fee(1, p) >= model_prob + margin``, rounded up to tick.
+
+    Returns None when no valid outcome-token price (< 1.0) clears the EV bar.
+    Rounding up to ``tick_size`` guarantees that ``order_limit`` (which rounds
+    down to the tick) cannot fill a level below the EV floor.
+    """
+    target = model_prob + margin
+    if target >= 1.0 or 1.0 - fee.fee(1.0, 1.0) < target:
+        return None
+    lo = max(0.0, target)
+    if lo - fee.fee(1.0, lo) >= target:
+        hi = lo
+    else:
+        hi = 1.0
+        for _ in range(40):
+            mid = 0.5 * (lo + hi)
+            if mid - fee.fee(1.0, mid) >= target:
+                hi = mid
+            else:
+                lo = mid
+    if tick_size:
+        try:
+            tick = Decimal(tick_size)
+        except InvalidOperation:
+            tick = Decimal(0)
+        if tick > 0:
+            floor_dec = (Decimal(str(hi)) / tick).to_integral_value(rounding=ROUND_FLOOR) * tick
+            floor_p = float(floor_dec)
+            if floor_p > 0.0 and floor_p - fee.fee(1.0, floor_p) >= target - 1e-12:
+                hi = floor_p
+            else:
+                hi = float(floor_dec + tick)
+    return hi if 0.0 < hi < 1.0 else None
 
 
 def min_buy_usd(book: OrderBook, limit_price: float) -> float:
@@ -382,7 +450,9 @@ class Trader:
                 for event in recovered:
                     if event["event"] in ("close", "partial_close"):
                         self.risk.record_realized_pnl(event["pnl"])
-                self.risk.record_equity(self.positions.marked_equity())
+            if recovered:
+                # The ambiguous broker order actually filled; reset the failure streak.
+                self.risk.record_success(self.positions.marked_equity())
             self.intents.reconcile(intent.id)
             self.record(
                 {
@@ -439,8 +509,16 @@ class Trader:
         return risk
 
     def apply_portfolio_caps(
-        self, params: MarketParams, spot: float, pricing: Pricing, plan: EntryPlan, book: OrderBook,
+        self,
+        params: MarketParams,
+        spot: float,
+        pricing: Pricing,
+        plan: EntryPlan,
+        book: OrderBook,
         outcome: str = "YES",
+        *,
+        fee: FeeSchedule = DEFAULT_CRYPTO_FEE,
+        model_prob: float | None = None,
     ) -> EntryPlan:
         """Shrink ``plan`` to fit the per-asset gross and delta caps (no-op when off)."""
         cfg = self.config
@@ -461,7 +539,8 @@ class Trader:
             "[ASSET_CAP] %s size $%.2f -> $%.2f (gross $%.2f, delta $%.2f)",
             params.asset.upper(), plan.size_usd, size, current["gross_usd"], current["delta_usd"],
         )
-        return replace(plan, size_usd=size, fill=estimate_buy_fill(book, size))
+        prob = side_prob(outcome, pricing.prob) if model_prob is None else model_prob
+        return reprice_entry_plan(book, fee, prob, size)
 
     # ------------------------------------------------------------------
     # Reprice pass
@@ -655,14 +734,30 @@ class Trader:
                     pos.market_id[:16], reason, shares, book.min_order_size,
                 )
             return None
+        fee = self.executor.get_market_fee(pos.condition_id, pos.token_id)
+        fee_schedule = fee if fee is not None else DEFAULT_CRYPTO_FEE
+        min_price: float | None = None
+        if self.config.exit_rule == "ev":
+            min_price = ev_exit_min_price(
+                model_prob, self.config.exit_margin, fee_schedule, tick_size=book.tick_size
+            )
+            if min_price is None:
+                return None
+            if book.source == "clob" and book.min_order_size > 0:
+                fillable = estimate_sell_fill(book, shares, order_limit(min_price, book.tick_size)).filled_shares
+                if fillable < book.min_order_size:
+                    logger.info(
+                        "[EXIT_UNFILLED] %s %s: %.2f fillable shares at >= %.4f under %g-share minimum",
+                        pos.market_id[:16], reason, fillable, min_price, book.min_order_size,
+                    )
+                    return None
         intent_id = (
             self.intents.pending(pos.market_id, pos.token_id, "SELL", shares)
             if self.intents is not None and self.live
             else None
         )
-        fee = self.executor.get_market_fee(pos.condition_id, pos.token_id)
         result = self.executor.sell(  # whichever outcome token is held
-            pos.token_id, shares, book, fee=fee if fee is not None else DEFAULT_CRYPTO_FEE,
+            pos.token_id, shares, book, min_price=min_price, fee=fee_schedule,
             condition_id=pos.condition_id,
         )
         self.journal_result(intent_id, result)
@@ -823,15 +918,32 @@ class Trader:
         interval = self.config.marks_interval_secs
         self._marks = [] if interval > 0 and time.time() - self._last_marks_at >= interval else None
 
+        # Phase 1: parse, price, record marks, and update/exit held positions;
+        # collect unheld entry candidates so Phase 2 can allocate scarce caps
+        # to stronger, faster-turning edges first.
+        candidates: list[tuple[ActiveMarket, MarketParams, Pricing, float, float]] = []
         for market in markets:
             if not self.running():
                 break
             try:
-                self.process_market(market, spots, market_data_at, stats)
+                self.process_market(market, spots, market_data_at, stats, candidates=candidates)
             except StatePersistenceError:
                 raise
             except Exception as exc:
                 logger.warning("Market processing error (%s): %s", market.market_id[:16], exc)
+                _inc(stats, "market_errors")
+
+        # Phase 2: evaluate entry candidates in descending holding-time-adjusted edge order.
+        candidates.sort(key=lambda item: item[4], reverse=True)
+        for market, params, pricing, spot, _score in candidates:
+            if not self.running():
+                break
+            try:
+                self.try_enter(market, params, pricing, market_data_at, stats, spot=spot)
+            except StatePersistenceError:
+                raise
+            except Exception as exc:
+                logger.warning("Market entry error (%s): %s", market.market_id[:16], exc)
                 _inc(stats, "market_errors")
 
         if self._marks:
@@ -876,12 +988,26 @@ class Trader:
             return row
         return {**row, "contract": {k: v for k, v in contract.items() if k != "description"}}
 
+    def _candidate_score(self, market: ActiveMarket, pricing: Pricing) -> float:
+        """Ranking key for Phase 2 entry ordering (holding-time-adjusted mid edge)."""
+        cfg = self.config
+        side = max(
+            (side_quote(market, o, pricing.prob) for o in cfg.sides if o == "YES" or market.no_token_id),
+            key=lambda q: q.prob - q.mid,
+        )
+        prob = side.prob
+        if cfg.model_consensus and pricing.smile_prob is not None:
+            prob = min(side_prob(side.outcome, p) for p in (pricing.legacy_prob, pricing.smile_prob))
+        return candidate_rank_score(prob - side.mid, market.hours_to_resolution)
+
     def process_market(
         self,
         market: ActiveMarket,
         spots: dict[str, float | None],
         market_data_at: datetime | None,
         stats: dict[str, object],
+        *,
+        candidates: list[tuple[ActiveMarket, MarketParams, Pricing, float, float]] | None = None,
     ) -> None:
         _inc(stats, "parse_attempted")
         params = parse_market(market.question, market.resolution_time)
@@ -911,6 +1037,8 @@ class Trader:
 
         pos = self.positions.get_position(market.market_id)
         if pos is not None:
+            if pos.status == "pending_redemption":
+                return
             held = side_quote(market, pos.outcome, model_prob)
             self.positions.record_market_data(
                 market.market_id,
@@ -926,6 +1054,9 @@ class Trader:
             self.evaluate_exit(pos, book=book, model_prob=held.prob, vol_source=pricing.vol_source)
             return
 
+        if candidates is not None:
+            candidates.append((market, params, pricing, spot, self._candidate_score(market, pricing)))
+            return
         self.try_enter(market, params, pricing, market_data_at, stats, spot=spot)
 
     def try_enter(
@@ -998,30 +1129,42 @@ class Trader:
         plan = plan_entry(
             book, fee, model_prob, mid_edge, self.positions,
             sizing_prob=None if cfg.kelly_shrink >= 1 else sizing_prob,
+            max_size_usd=cfg.max_order_usd if cfg.max_order_usd > 0 else None,
         )
-        min_usd = min_buy_usd(book, entry_limit_price(model_prob, cfg.entry_threshold))
+        limit = entry_limit_price(model_prob, cfg.entry_threshold)
+        min_usd = min_buy_usd(book, limit)
         if plan.size_usd < min_usd:
             if plan.size_usd < MIN_ORDER_ROUND_UP_FRACTION * min_usd:
                 if plan.size_usd > 0:  # 0 is Kelly declining the fee-inclusive edge
                     _inc(stats, "below_min_order")
                 return None
             size = min(min_usd, self.positions.entry_headroom_usd())
-            plan = replace(plan, size_usd=size, fill=estimate_buy_fill(book, size))
+            plan = reprice_entry_plan(book, fee, model_prob, size)
             _inc(stats, "min_order_rounded")
         if spot is not None:
-            capped = self.apply_portfolio_caps(params, spot, pricing, plan, book, side.outcome)
+            capped = self.apply_portfolio_caps(
+                params, spot, pricing, plan, book, side.outcome, fee=fee, model_prob=model_prob
+            )
             if capped.size_usd < plan.size_usd and capped.size_usd < min_usd:
                 _inc(stats, "asset_capped")
             plan = capped
+        expiry_headroom = self.positions.expiry_headroom_usd(params.expiry)
+        if plan.size_usd > expiry_headroom:
+            if expiry_headroom < min_usd:
+                logger.info("Per-expiry cap reached for %s — skip", params.expiry.strftime("%Y-%m-%d"))
+                return None
+            logger.info(
+                "[EXPIRY_CAP] %s size $%.2f -> $%.2f",
+                params.expiry.strftime("%Y-%m-%d"), plan.size_usd, expiry_headroom,
+            )
+            plan = reprice_entry_plan(book, fee, model_prob, expiry_headroom)
         if cfg.max_order_usd and plan.size_usd > cfg.max_order_usd:
-            plan = replace(plan, size_usd=cfg.max_order_usd, fill=estimate_buy_fill(book, cfg.max_order_usd))
+            plan = reprice_entry_plan(book, fee, model_prob, cfg.max_order_usd)
         if plan.size_usd < min_usd or not plan.fill.complete:
             return None
-        if not self.positions.has_expiry_headroom(params.expiry, plan.size_usd):
-            logger.info("Per-expiry cap reached for %s — skip", params.expiry.strftime("%Y-%m-%d"))
-            return None
 
-        erased = plan.edge < cfg.entry_threshold
+        limit_fill = estimate_buy_fill(book, plan.size_usd, order_limit(limit, book.tick_size))
+        erased = plan.edge < cfg.entry_threshold or limit_fill.filled_shares <= 0
         self.record(
             {
                 "event": "signal_evaluation",
@@ -1105,7 +1248,7 @@ class Trader:
             )
             return None
         if self.live:
-            plan = self.cap_to_wallet(plan, book, market.market_id, stats, min_usd)
+            plan = self.cap_to_wallet(plan, book, market.market_id, stats, min_usd, fee=fee, model_prob=model_prob)
             if plan is None:
                 return None
         result = self._buy(market, params, side, sigma, vol_source, book, fee, plan)
@@ -1119,6 +1262,9 @@ class Trader:
     def cap_to_wallet(
         self, plan: EntryPlan, book: OrderBook, market_id: str, stats: dict[str, object],
         min_usd: float = MIN_ORDER_USD,
+        *,
+        fee: FeeSchedule = DEFAULT_CRYPTO_FEE,
+        model_prob: float | None = None,
     ) -> EntryPlan | None:
         """Shrink a live buy to the wallet's spendable pUSD, or None to skip it.
 
@@ -1144,7 +1290,8 @@ class Trader:
         logger.info(
             "[WALLET_CAP] %s size $%.2f -> $%.2f (wallet $%.2f)", market_id[:16], plan.size_usd, spendable, balance
         )
-        return replace(plan, size_usd=spendable, fill=estimate_buy_fill(book, spendable))
+        prob = (plan.executable_price + plan.edge) if model_prob is None else model_prob
+        return reprice_entry_plan(book, fee, prob, spendable)
 
     def _buy(
         self,

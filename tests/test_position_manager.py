@@ -537,3 +537,20 @@ def test_sale_leaving_unsellable_dust_closes_the_position(tmp_path):
     assert pnl == pytest.approx((0.22 - 0.185) * 8.91 - 0.185 * 0.008919 - 0.01 - 0.015)
     assert not manager.has_position("m1")
     assert manager.closed_within("m1", 3600)
+
+
+def test_expiry_headroom_usd_tracks_remaining_capacity_and_excludes_pending(tmp_path):
+    mgr = PositionManager(starting_nav=1000.0, positions_file=tmp_path / "positions.json")
+    expiry = datetime.now(UTC) + timedelta(days=10)
+    assert mgr.expiry_headroom_usd(expiry) == pytest.approx(150.0)
+
+    mgr.open_position(make_position(
+        market_id="m-1", question="q", asset="btc", strike=100_000, expiry=expiry,
+        option_type="european", yes_token_id="t1", yes_price=0.5, size_usd=120.0, model_prob=0.6,
+    ))
+    assert mgr.expiry_headroom_usd(expiry) == pytest.approx(30.0)
+    assert mgr.has_expiry_headroom(expiry, 30.0)
+    assert not mgr.has_expiry_headroom(expiry, 31.0)
+
+    mgr.mark_pending_redemption("m-1", 1.0)
+    assert mgr.expiry_headroom_usd(expiry) == pytest.approx(150.0)

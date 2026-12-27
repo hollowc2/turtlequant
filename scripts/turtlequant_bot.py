@@ -40,6 +40,7 @@ import os
 import signal
 import sys
 import time
+from collections.abc import Callable
 from datetime import datetime
 from logging.handlers import RotatingFileHandler
 from pathlib import Path
@@ -52,7 +53,7 @@ from turtlequant.market_scanner import MarketScanner
 from turtlequant.notifications import NotificationQueue
 from turtlequant.order_intents import OrderIntentLedger
 from turtlequant.order_reconciliation import ReconciliationError, reconcile_outstanding
-from turtlequant.position_manager import PositionManager
+from turtlequant.position_manager import PositionManager, StatePersistenceError
 from turtlequant.risk_controls import DEFAULT_MAX_DAILY_LOSS_PCT, RiskControls
 from turtlequant.trader import Trader, TraderConfig
 from turtlequant.vol_surface import VolSurface
@@ -94,12 +95,23 @@ DEFAULT_ENTRY_THRESHOLD = 0.05  # 5% minimum edge
 DEFAULT_KELLY_FRACTION = 0.25
 DEFAULT_STARTING_NAV = 1000.0
 DEFAULT_CALIBRATION_RMSE = 0.05
+DEFAULT_MAX_IV_AGE_SECS = 900.0
 DEFAULT_STATE_DIR = Path("state/turtlequant")
 
 SCAN_INTERVAL_SECS = 60
 REPRICE_INTERVAL_SECS = 30
 
 running = True
+
+
+def _run_pass(name: str, fn: Callable[[], object]) -> None:
+    """Run one loop pass; persistence errors stop the bot, transient faults log and continue."""
+    try:
+        fn()
+    except StatePersistenceError:
+        raise
+    except Exception:
+        logger.exception("%s pass failed; continuing", name)
 
 
 # ---------------------------------------------------------------------------
@@ -347,7 +359,7 @@ def main() -> None:
     parser.add_argument(
         "--max-iv-age-secs",
         type=float,
-        default=float(os.getenv("MAX_IV_AGE_SECS", "0")),
+        default=float(os.getenv("MAX_IV_AGE_SECS", str(DEFAULT_MAX_IV_AGE_SECS))),
         metavar="SECONDS",
         help="Ignore Deribit IV older than this and block entries (0 = no limit)",
     )
@@ -565,11 +577,11 @@ def main() -> None:
     while running:
         now = time.time()
         if now - last_reprice_time >= REPRICE_INTERVAL_SECS:
-            trader.reprice_positions()
+            _run_pass("reprice", trader.reprice_positions)
             last_reprice_time = now
         if now - last_scan_time >= SCAN_INTERVAL_SECS:
             last_scan_time = now
-            trader.scan()
+            _run_pass("scan", trader.scan)
         time.sleep(5)
 
     notifier.close()

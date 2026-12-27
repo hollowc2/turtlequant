@@ -1020,7 +1020,6 @@ dependencies = [
     { name = "eth-abi" },
     { name = "eth-account" },
     { name = "numpy" },
-    { name = "pandas" },
     { name = "pillow" },
     { name = "prometheus-client" },
     { name = "py-clob-client-v2" },
@@ -1030,6 +1029,7 @@ dependencies = [
 
 [package.dev-dependencies]
 dev = [
+    { name = "pandas" },
     { name = "pytest" },
     { name = "ruff" },
 ]
@@ -1039,7 +1039,6 @@ requires-dist = [
     { name = "eth-abi", specifier = ">=5.2.0" },
     { name = "eth-account", specifier = ">=0.13.7" },
     { name = "numpy", specifier = ">=2.0.0" },
-    { name = "pandas", specifier = ">=3.0.0" },
     { name = "pillow", specifier = ">=12.0.0" },
     { name = "prometheus-client", specifier = ">=0.21.0" },
     { name = "py-clob-client-v2", specifier = ">=1.2.2" },
@@ -1049,6 +1048,7 @@ requires-dist = [
 
 [package.metadata.requires-dev]
 dev = [
+    { name = "pandas", specifier = ">=3.0.0" },
     { name = "pytest", specifier = ">=9.0.2" },
     { name = "ruff", specifier = ">=0.15.15" },
 ]

@@ -12,17 +12,18 @@ from pathlib import Path
 
 import pytest
 
-from turtlequant.clob_execution import ExecutionClient, OrderBook
+from turtlequant.clob_execution import ExecutionClient, FeeSchedule, OrderBook
 from turtlequant.history import DIAGNOSTICS_JSONL, HISTORY_JSONL, MARKS_JSONL
 from turtlequant.market_scanner import ActiveMarket
 from turtlequant.order_intents import OrderIntentLedger
-from turtlequant.position_manager import PositionManager, make_position
+from turtlequant.position_manager import PositionManager, StatePersistenceError, make_position
 from turtlequant.risk_controls import RiskControls
 from turtlequant.trader import (
     MIN_ORDER_SHARE_BUFFER,
     Trader,
     TraderConfig,
     entry_limit_price,
+    ev_exit_min_price,
     plan_entry,
 )
 
@@ -67,9 +68,10 @@ class FakeVol:
 class FakeClob:
     """YES book as given; the NO token ("no-1") mirrors it, as on the live CLOB."""
 
-    def __init__(self, bids=((0.39, 500),), asks=((0.41, 500),), min_size=None):
+    def __init__(self, bids=((0.39, 500),), asks=((0.41, 500),), min_size=None, tick_size=""):
         self.bids, self.asks = bids, asks
         self.min_size = min_size  # the exchange's minimum order in shares; None = not reported
+        self.tick_size = tick_size
         self.book_calls = 0
         self.tokens_booked: list[str] = []
 
@@ -86,6 +88,8 @@ class FakeClob:
         }
         if self.min_size is not None:
             book["min_order_size"] = str(self.min_size)
+        if self.tick_size:
+            book["tick_size"] = self.tick_size
         return book
 
     def get_clob_market_info(self, _condition_id):
@@ -1329,3 +1333,184 @@ def test_marks_write_a_market_description_once_a_day(tmp_path):
     trader._last_marks_at = 0.0
     trader.scan()
     assert events(tmp_path, MARKS_JSONL)[2]["rows"][0]["contract"]["description"] == rules
+
+
+def test_ev_exit_min_price_solves_fee_floor_and_rounds_up_to_tick():
+    fee = FeeSchedule(rate=0.07, exponent=1.0)
+    floor = ev_exit_min_price(0.50, 0.01, fee, tick_size="0.01")
+    assert floor == pytest.approx(0.53)
+    assert floor - fee.fee(1.0, floor) >= 0.51
+    assert 0.52 - fee.fee(1.0, 0.52) < 0.51  # one tick lower would violate EV bar
+
+    assert ev_exit_min_price(0.50, 0.01, FeeSchedule(0.0, 1.0), tick_size="0.01") == pytest.approx(0.51)
+    assert ev_exit_min_price(0.99, 0.02, fee, tick_size="0.01") is None
+
+
+def test_ev_exit_never_sweeps_below_ev_floor(tmp_path):
+    # Model ~0.52, margin 0.01 -> EV floor ~0.55. Top bid is rich (0.65 for 10 shares),
+    # second bid is a 0.30 cliff. EV exit must take only the 10 rich shares and hold the rest.
+    clob = FakeClob(bids=((0.65, 10), (0.30, 500)), asks=((0.67, 500),), min_size=5, tick_size="0.01")
+    trader = make_trader(tmp_path, clob=clob, exit_rule="ev")
+    hold(trader, entry_price=0.50, token_size=20.0)
+
+    trader.reprice_positions()
+
+    pos = trader.positions.get_position("m-1")
+    assert pos is not None and pos.token_size == pytest.approx(10.0)
+    partial = [e for e in events(tmp_path) if e["event"] == "partial_close"][0]
+    assert partial["yes_price"] == pytest.approx(0.65)
+    assert partial["filled_shares"] == pytest.approx(10.0)
+
+
+def test_ev_exit_holds_when_fillable_depth_at_floor_is_below_min_order_size(tmp_path):
+    clob = FakeClob(bids=((0.65, 2), (0.30, 500)), asks=((0.67, 500),), min_size=5, tick_size="0.01")
+    trader = make_trader(tmp_path, clob=clob, exit_rule="ev")
+    hold(trader, entry_price=0.50, token_size=20.0)
+
+    trader.reprice_positions()
+
+    pos = trader.positions.get_position("m-1")
+    assert pos is not None and pos.token_size == pytest.approx(20.0)
+    assert [e for e in events(tmp_path) if e["event"] in ("order", "close", "partial_close")] == []
+    assert trader.risk.consecutive_failures == 0
+
+
+def test_scan_skips_pending_redemption_position(tmp_path):
+    clob = FakeClob(bids=((0.95, 500),), asks=((0.96, 500),))
+    trader = make_trader(tmp_path, scanner=FakeScanner([market(bid=0.95, ask=0.96)]), clob=clob, exit_rule="ev")
+    hold(trader)
+    trader.positions.mark_pending_redemption("m-1", 1.0)
+
+    trader.scan()
+
+    assert clob.book_calls == 0
+    pos = trader.positions.get_position("m-1")
+    assert pos is not None and pos.status == "pending_redemption"
+    assert [e for e in events(tmp_path) if e["event"] in ("order", "close", "partial_close")] == []
+
+
+def test_reconcile_in_process_resets_consecutive_failures_on_recovered_fill(tmp_path):
+    class Broker:
+        def get_order(self, order_id):
+            assert order_id == "order-1"
+            return {"status": "matched", "makingAmount": "10", "takingAmount": "4"}
+
+        def get_trades(self, _params):
+            return [{"taker_order_id": "order-1", "status": "CONFIRMED", "trader_side": "TAKER",
+                     "size": "10", "price": "0.4", "fee_rate_bps": "700"}]
+
+    ledger = OrderIntentLedger(tmp_path / "intents.sqlite3")
+    trader = make_trader(
+        tmp_path, mode="live", intents=ledger,
+        executor=ExecutionClient(mode="live", allow_live=True, clob_client=Broker()),
+    )
+    trader.positions.open_position(make_position(
+        "m-1", "q", "btc", 100_000, datetime.now(UTC) + timedelta(days=10), "european", "yes-1", 0.5, 10.0, 0.7, 20.0,
+    ))
+    intent = ledger.pending("m-1", "yes-1", "SELL", 20.0)
+    ledger.submitted(intent, "order-1", {})
+    trader.risk.record_failure("ambiguous timeout")
+    assert trader.risk.consecutive_failures == 1
+
+    trader.reconcile_in_process()
+
+    assert trader.risk.consecutive_failures == 0
+    assert trader.risk.halt_reason == ""
+
+
+def test_bot_run_pass_catches_transient_errors_and_default_max_iv_age():
+    import importlib.util
+
+    script = Path(__file__).resolve().parents[1] / "scripts" / "turtlequant_bot.py"
+    spec = importlib.util.spec_from_file_location("turtlequant_bot_script", script)
+    bot = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(bot)
+
+    assert bot.DEFAULT_MAX_IV_AGE_SECS == 900.0
+    bot._run_pass("scan", lambda: (_ for _ in ()).throw(RuntimeError("transient spot failure")))
+    with pytest.raises(StatePersistenceError):
+        bot._run_pass("scan", lambda: (_ for _ in ()).throw(StatePersistenceError("disk full")))
+
+
+def test_rounding_up_into_worse_ask_recomputes_edge_and_rejects(tmp_path):
+    kelly_usd, limit = kelly_entry(tmp_path / "probe")
+    # Top ask covers raw/preliminary Kelly cleanly at 0.41; rounding up to 1.8x Kelly
+    # walks into the 0.75 second ask and drags the fee-inclusive edge below 5%.
+    top_shares = (1.25 * kelly_usd) / 0.41
+    clob = FakeClob(
+        bids=((0.39, 500),),
+        asks=((0.41, top_shares), (0.75, 500)),
+        min_size=min_size_costing(1.8 * kelly_usd, limit),
+    )
+    trader = make_trader(tmp_path, clob=clob)
+
+    stats = trader.scan()
+
+    assert not trader.positions.has_position("m-1")
+    assert stats["min_order_rounded"] == 1
+    assert stats["ask_erased_edge"] == 1
+    sig = [e for e in events(tmp_path, DIAGNOSTICS_JSONL) if e["event"] == "signal_evaluation"][0]
+    assert sig["ask_erased_edge"] is True
+    assert sig["executable_price"] > 0.47
+
+
+def test_scan_ranks_stronger_faster_candidate_ahead_of_earlier_listed_market(tmp_path):
+    # Listed first: longer hold (80d) and smaller edge (ask 0.44).
+    # Listed second: shorter hold (10d) and bigger edge (ask 0.34).
+    slow = market(bid=0.42, ask=0.44, market_id="m-slow", days=80)
+    slow.yes_token_id, slow.no_token_id = "yes-slow", "no-slow"
+    fast = market(bid=0.32, ask=0.34, market_id="m-fast", days=10)
+    fast.yes_token_id, fast.no_token_id = "yes-fast", "no-fast"
+
+    class MultiBookClob(FakeClob):
+        def get_order_book(self, token_id):
+            if token_id == "yes-slow":
+                return {"bids": [{"price": "0.42", "size": "500"}], "asks": [{"price": "0.44", "size": "500"}]}
+            return {"bids": [{"price": "0.32", "size": "500"}], "asks": [{"price": "0.34", "size": "500"}]}
+
+    # Asset exposure cap leaves room for one ~$20 position: m-fast must win it.
+    trader = make_trader(
+        tmp_path,
+        scanner=FakeScanner([slow, fast]),
+        clob=MultiBookClob(),
+        max_asset_exposure_pct=0.025,  # $25 cap on $1000 NAV
+        max_order_usd=25.0,
+    )
+
+    trader.scan()
+
+    assert trader.positions.has_position("m-fast")
+    assert not trader.positions.has_position("m-slow")
+
+
+def test_expiry_cap_shrinks_entry_instead_of_binary_rejecting(tmp_path):
+    expiry = datetime.now(UTC) + timedelta(days=90)
+    m = market(bid=0.39, ask=0.41, market_id="m-2", days=90)
+    m.resolution_time = expiry
+    trader = make_trader(tmp_path, scanner=FakeScanner([m]))
+    # Existing position consumes $120 of the $150 (15% of $1000) per-expiry cap,
+    # leaving $30 headroom. Uncapped Kelly wants ~$42 -> shrink to $30 instead of skipping.
+    trader.positions.open_position(make_position(
+        market_id="m-existing", question="q", asset="btc", strike=90_000, expiry=expiry,
+        option_type="european", yes_token_id="yes-old", yes_price=0.5, size_usd=120.0, model_prob=0.6,
+    ))
+
+    trader.scan()
+
+    pos = trader.positions.get_position("m-2")
+    assert pos is not None
+    assert pos.size_usd == pytest.approx(30.0)
+
+
+def test_max_order_usd_caps_preliminary_walk_on_thin_top_of_book(tmp_path):
+    # Top ask has $15 at 0.41 (healthy ~9% edge); second ask is 0.65 (no edge).
+    # Uncapped Kelly (~$45) would walk into 0.65 and abort; max_order_usd=$10 must fill cleanly at 0.41.
+    clob = FakeClob(bids=((0.39, 500),), asks=((0.41, 15.0 / 0.41), (0.65, 500)))
+    trader = make_trader(tmp_path, clob=clob, max_order_usd=10.0)
+
+    trader.scan()
+
+    pos = trader.positions.get_position("m-1")
+    assert pos is not None
+    assert pos.size_usd == pytest.approx(10.0)
+    assert pos.entry_price == pytest.approx(0.41)
