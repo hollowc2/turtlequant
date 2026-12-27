@@ -54,9 +54,17 @@ BUCKET_EDGES = np.linspace(0.0, 1.0, 11)  # 10 buckets: [0,0.1), [0.1,0.2), ...
 def fetch_daily_prices(symbol: str, years: int) -> pd.DataFrame:
     end_ms = int(datetime.now(UTC).timestamp() * 1000)
     start_ms = end_ms - years * 365 * 86_400_000
-    df = fetch_klines(symbol, "1d", start_ms, end_ms)
-    if df.empty:
+    table = fetch_klines(symbol, "1d", start_ms, end_ms)
+    if table.empty:
         raise RuntimeError(f"No data returned for {symbol}")
+    df = pd.DataFrame(
+        {
+            "open_time": table["open_time"],
+            "close": table["close"],
+            "high": table["high"],
+            "low": table["low"],
+        }
+    )
     df = df.set_index("open_time").sort_index()
     prices = df[["close", "high", "low"]].astype(float)
     print(f"Fetched {len(prices)} daily OHLCV rows for {symbol} ({prices.index[0].date()} – {prices.index[-1].date()})")

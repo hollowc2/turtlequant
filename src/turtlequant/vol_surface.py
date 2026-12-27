@@ -372,8 +372,13 @@ class VolSurface:
         try:
             end_ms = int(datetime.now(UTC).timestamp() * 1000)
             start_ms = end_ms - _REALIZED_LOOKBACK_DAYS * 86_400_000
-            df = fetch_klines(symbol, "1d", start_ms, end_ms)
-            closes = df["close"].astype(float).values if not df.empty else []
+            table = fetch_klines(symbol, "1d", start_ms, end_ms)
+            closes = (
+                np.asarray([float(c) for c in table["close"]], dtype=float)
+                if not table.empty
+                else np.asarray([], dtype=float)
+            )
+            closes = closes[np.isfinite(closes) & (closes > 0)]
             if len(closes) < 5:
                 return _WIDE_FALLBACK_VOL, "wide_fallback"
             log_returns = np.log(closes[1:] / closes[:-1])
