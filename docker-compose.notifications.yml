@@ -18,6 +18,7 @@ services:
       - /opt/turtlequant/state:/logs:ro
       - ./notification-state:/state
       - ./notification-secrets/discord-msg-webhook:/run/secrets/discord-msg-webhook:ro
+      - ./notification-secrets/discord-warnings-webhook:/run/secrets/discord-warnings-webhook:ro
     logging:
       driver: json-file
       options:
