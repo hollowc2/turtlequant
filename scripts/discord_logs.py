@@ -18,6 +18,11 @@ from pathlib import Path
 
 LOG_LEVEL = re.compile(rb"^\d{2}:\d{2}:\d{2} \[([A-Z]+)\] ")
 ALERT_LEVELS = {b"WARNING", b"ERROR", b"CRITICAL"}
+# Suppress single intermediate urllib3 retries; final retry (total=0) and
+# subsequent ERROR logs from callers are still forwarded.
+TRANSIENT_RETRY_WARNING = re.compile(
+    rb"^\d{2}:\d{2}:\d{2} \[WARNING\] urllib3\.connectionpool: Retrying \(Retry\(total=[1-9]\d*,"
+)
 
 
 def redact(text: str) -> str:
@@ -72,7 +77,12 @@ class LogForwarder:
                 if not raw:
                     break
                 level = LOG_LEVEL.match(raw)
-                include = level[1] in ALERT_LEVELS if level else forwarding
+                if level:
+                    include = level[1] in ALERT_LEVELS and not (
+                        level[1] == b"WARNING" and TRANSIENT_RETRY_WARNING.match(raw)
+                    )
+                else:
+                    include = forwarding
                 oversized = not raw.endswith(b"\n")
                 if oversized:
                     if len(raw) < 65536:

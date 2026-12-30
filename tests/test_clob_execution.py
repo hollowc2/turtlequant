@@ -211,15 +211,60 @@ def test_build_clob_client_derives_api_creds_when_not_in_env(monkeypatch):
 
     fake_creds = MagicMock(api_key="k", api_secret="s", api_passphrase="p")
     fake_client = MagicMock()
-    fake_client.create_or_derive_api_key.return_value = fake_creds
+    fake_client.derive_api_key.return_value = fake_creds
 
     with patch("py_clob_client_v2.ClobClient", return_value=fake_client) as mock_ctor:
         client = ExecutionClient(mode="live", allow_live=True)
 
     assert client._client is fake_client
     mock_ctor.assert_called_once()
-    fake_client.create_or_derive_api_key.assert_called_once()
+    fake_client.derive_api_key.assert_called_once()
+    fake_client.create_api_key.assert_not_called()
+    fake_client.create_or_derive_api_key.assert_not_called()
     fake_client.set_api_creds.assert_called_once_with(fake_creds)
+
+
+@pytest.mark.parametrize("status_code", [400, 404])
+def test_build_clob_client_creates_api_creds_when_derive_reports_missing(monkeypatch, status_code):
+    monkeypatch.setenv("POLYMARKET_PRIVATE_KEY", "0x" + "11" * 32)
+    monkeypatch.delenv("POLYMARKET_API_KEY", raising=False)
+    monkeypatch.delenv("API_KEY", raising=False)
+
+    class _StatusError(Exception):
+        def __init__(self, code: int):
+            self.status_code = code
+
+    fake_creds = MagicMock(api_key="k", api_secret="s", api_passphrase="p")
+    fake_client = MagicMock()
+    fake_client.derive_api_key.side_effect = _StatusError(status_code)
+    fake_client.create_api_key.return_value = fake_creds
+
+    with patch("py_clob_client_v2.ClobClient", return_value=fake_client):
+        client = ExecutionClient(mode="live", allow_live=True)
+
+    assert client._client is fake_client
+    fake_client.derive_api_key.assert_called_once()
+    fake_client.create_api_key.assert_called_once()
+    fake_client.set_api_creds.assert_called_once_with(fake_creds)
+
+
+def test_build_clob_client_reraises_transient_derive_error(monkeypatch):
+    monkeypatch.setenv("POLYMARKET_PRIVATE_KEY", "0x" + "11" * 32)
+    monkeypatch.delenv("POLYMARKET_API_KEY", raising=False)
+    monkeypatch.delenv("API_KEY", raising=False)
+
+    class _ServerError(Exception):
+        status_code = 502
+
+    fake_client = MagicMock()
+    fake_client.derive_api_key.side_effect = _ServerError("bad gateway")
+
+    with patch("py_clob_client_v2.ClobClient", return_value=fake_client):
+        with pytest.raises(_ServerError, match="bad gateway"):
+            ExecutionClient(mode="live", allow_live=True)
+
+    fake_client.derive_api_key.assert_called_once()
+    fake_client.create_api_key.assert_not_called()
 
 
 def test_live_deposit_wallet_passes_type_3_and_funder_to_the_client(monkeypatch):

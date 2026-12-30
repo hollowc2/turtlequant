@@ -102,3 +102,29 @@ def test_skips_info_and_saves_cursor_without_posting(tmp_path):
     assert "Traceback: details" in content
     assert "next scan" not in content
     assert "extra scan details" not in content
+
+
+def test_skips_intermediate_urllib3_retry_warnings_only(tmp_path):
+    log = tmp_path / "bot.log"
+    log.touch()
+    state = tmp_path / "state"
+    forwarder = module.LogForwarder({"LIVE": log}, state, tmp_path / "secret")
+    forwarder.post = Mock()
+    log.write_text(
+        "01:46:08 [WARNING] urllib3.connectionpool: Retrying "
+        "(Retry(total=1, connect=1, read=1, redirect=None, status=2)) "
+        "after connection broken by 'NameResolutionError(...)': /api/v3/ticker/price?symbol=ETHUSDT\n"
+    )
+    forwarder.forward_once()
+    forwarder.post.assert_not_called()
+    assert json.loads(state.read_text())["LIVE"]["offset"] == log.stat().st_size
+
+    with log.open("a") as stream:
+        stream.write(
+            "01:46:09 [WARNING] urllib3.connectionpool: Retrying "
+            "(Retry(total=0, connect=0, read=1, redirect=None, status=2)) "
+            "after connection broken by 'NameResolutionError(...)': /api/v3/ticker/price?symbol=ETHUSDT\n"
+        )
+    forwarder.forward_once()
+    forwarder.post.assert_called_once()
+    assert "Retry(total=0," in forwarder.post.call_args.args[0]

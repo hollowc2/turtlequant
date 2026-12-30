@@ -528,9 +528,18 @@ class ExecutionClient:
             return ClobClient(**kwargs)
 
         client = ClobClient(**kwargs)
-        creds = client.create_or_derive_api_key()
+        # Derive first so restarts do not trigger a noisy POST /auth/api-key 400
+        # error log from py_clob_client_v2 when credentials already exist.
+        try:
+            creds = client.derive_api_key()
+            logger.info("Derived CLOB API credentials from private key")
+        except Exception as exc:
+            if getattr(exc, "status_code", None) not in (400, 404):
+                raise
+            logger.info("CLOB API credentials not derived (status=%s); creating", exc.status_code)
+            creds = client.create_api_key()
+            logger.info("Created CLOB API credentials from private key")
         client.set_api_creds(creds)
-        logger.info("Derived CLOB API credentials from private key")
         return client
 
     def _sign_and_post(self, order_args: Any, order_type: Any) -> Any:
